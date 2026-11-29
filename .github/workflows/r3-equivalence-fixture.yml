@@ -1,0 +1,44 @@
+name: R3 equivalence capture fixture check
+on:
+  push:
+    branches: [review/r3-quality]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONIOENCODING: utf8
+      PYTHONDONTWRITEBYTECODE: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Obtain released R2 artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46301626536 --repo wodnd323-oss/PRINT-SIMULATOR --name hardys-r2-46301626536-1 --dir downloads
+          if ($LASTEXITCODE -ne 0) { throw 'Missing R2 candidate' }
+          $zip = (Get-ChildItem downloads -Recurse -Filter '*Full_Install.zip').FullName
+          if ((Get-FileHash $zip).Hash.ToLowerInvariant() -ne '1bbf15f47354c48e45f15df490b2335c525e5c6970b6036468c7f0d3d570056b') { throw 'Incorrect R2' }
+          Expand-Archive $zip downloads/app
+      - name: Confirm capture is repeatable across two fresh processes
+        shell: pwsh
+        run: |
+          $app = (Get-ChildItem downloads/app -Directory).FullName
+          $python = "$app/runtime/python/python.exe"
+          & $python verification/v11_2_followup/test_r3_equivalence.py --app $app --out receipts/first.json
+          if ($LASTEXITCODE -ne 0) { throw 'Initial capture failed' }
+          & $python verification/v11_2_followup/test_r3_equivalence.py --app $app --out receipts/second.json --compare receipts/first.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 self-comparison failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r3-equivalence-fixtures
+          path: receipts/
