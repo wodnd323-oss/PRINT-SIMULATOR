@@ -1,7 +1,7 @@
 """Read a target gradient and jointly fit printable RGB gradient stops."""
 import hashlib,json,math,pathlib,itertools
 import numpy as np
-from PIL import Image
+from PIL import Image,ImageCms
 from color_model import rgb_to_lab,save_srgb
 from inverse_color import inverse_color,ink_code_limit
 from proof_rgb_image import read_image_srgb
@@ -12,33 +12,41 @@ def _curve(stops,positions):
     stops=np.asarray(stops,dtype=float);knots=np.linspace(0,1,len(stops))
     return np.stack([np.interp(positions,knots,stops[:,c]) for c in range(3)],axis=-1)
 
-def _quantized_ramp(stops):
-    """Enumerate 8-bit RGB states, including half-code transition boundaries.
+def _rgb_codes(rgb):
+    """Pack RGB rows so NumPy can sort integer keys without sorting 3 columns."""
+    r, g, b = np.asarray(rgb, dtype=np.int32).reshape(-1, 3).T
+    return (r << 16) | (g << 8) | b
 
-    Fixed-distance samples can skip short-lived combinations of channel codes.
-    The path is piecewise constant after rounding; its transitions occur at
-    each channel's half-integer crossings. Boundary neighbours conservatively
-    include floating-point interpolation/tie-rounding variants.
-    """
-    stops=np.asarray(stops,dtype=int);segments=[]
-    for a,b in zip(stops[:-1],stops[1:]):
-        delta=b-a;cuts=[0.,1.]
-        for c in range(3):
-            if delta[c]:cuts.extend(((np.arange(min(a[c],b[c]),max(a[c],b[c]))+.5-a[c])/delta[c]).tolist())
-        cuts=np.unique(cuts)
-        positions=np.r_[cuts,(cuts[:-1]+cuts[1:])/2,np.clip(cuts-1e-12,0,1),np.clip(cuts+1e-12,0,1)]
-        samples=a+positions[:,None]*delta
-        segments.append(np.rint(samples).astype(int))
-        # At coincident half-code crossings, global interpolation can round
-        # channels to different sides. Include every tie combination, not only
-        # a common +/- epsilon applied to all channels.
-        for row in a+cuts[:,None]*delta:
-            choices=[]
-            for value in row:
-                low=math.floor(value)
-                choices.append([low,low+1] if abs(value-low-.5)<1e-9 else [round(value)])
-            segments.append(np.array(list(itertools.product(*choices)),dtype=int))
-    return np.unique(np.vstack(segments),axis=0)
+
+def _quantized_ramp(stops):
+    """Enumerate rounded interval colors and every coincident half-code tie."""
+    stops = np.asarray(stops, dtype=int)
+    states = []
+    for start, end in zip(stops[:-1], stops[1:]):
+        delta = end - start
+        cuts = [0., 1.]
+        for channel in np.flatnonzero(delta):
+            lo, hi = sorted((start[channel], end[channel]))
+            cuts.extend((np.arange(lo, hi) + .5 - start[channel]) / delta[channel])
+        cuts = np.unique(cuts)
+        mids = (cuts[:-1] + cuts[1:]) / 2
+        states.append(_rgb_codes(np.rint(start + mids[:, None] * delta)))
+
+        values = start + cuts[:, None] * delta
+        floor = np.floor(values)
+        ties = np.abs(values - floor - .5) < 1e-9
+        lower = np.where(ties, floor, np.rint(values)).astype(int)
+        upper = lower + ties
+        states.extend((_rgb_codes(lower), _rgb_codes(upper)))
+        # At a simultaneous transition each tied channel may round either way.
+        mixed = ties.sum(axis=1) >= 2
+        if mixed.any():
+            lower, upper = lower[mixed], upper[mixed]
+            for choice in itertools.product((False, True), repeat=3):
+                states.append(_rgb_codes(np.where(choice, upper, lower)))
+    codes = np.unique(np.concatenate(states))
+    return np.stack((codes >> 16, (codes >> 8) & 255, codes & 255), axis=-1)
+
 
 def _preview_size(width, height):
     """Keep the sampled rectangle's proportions within the preview pixel budget."""
@@ -161,7 +169,7 @@ def inverse_gradient(filename,payload,document):
     if not math.isfinite(tac) or not 100<=tac<=400:raise ValueError('잉크량 상한은 100~400%여야 합니다.')
     target,axis,target_preview,analysis=_analyze(filename,payload)
     limit=ink_code_limit(tac)
-    from prediction import Predictor,gamut_flags
+    from prediction import Predictor,gamut_flags,image
     mode=payload.get('model_mode','photo')
     if mode=='icc':strength=0.
     predictor=Predictor(document,strength,mode)
@@ -171,16 +179,29 @@ def inverse_gradient(filename,payload,document):
         return predicted,values
     sample_t=np.linspace(0,1,33);target_lab=rgb_to_lab(target)
     weights=np.ones(33);weights[[0,-1]]=2
-    endpoints=[inverse_color({'rgb':target[n].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document) for n in (0,-1)]
+    endpoints=[inverse_color({'rgb':target[n].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document,predictor=predictor) for n in (0,-1)]
     seeds=[np.array([r['rgb_result']['input_rgb'] for r in endpoints]).reshape(-1),target[[0,-1]].reshape(-1),np.full(6,255)]
+    # The search revisits stops when refining several seeds. Scores depend
+    # only on these 6 or 9 bytes during this request's fixed forward model.
+    scores_by_stops = {}
     def score(candidates,count):
-        candidates=np.asarray(candidates,dtype=int).reshape(-1,count,3)
-        inputs=np.rint(np.stack([_curve(s,sample_t) for s in candidates])).astype(int)
-        predicted,ink=forward(inputs.reshape(-1,3));predicted=predicted.reshape(-1,33,3);ink=ink.reshape(-1,33,4)
-        delta=np.linalg.norm(rgb_to_lab(predicted)-target_lab,axis=-1)
-        cost=np.average(delta**2,axis=1,weights=weights)+.2*np.max(delta**2,axis=1)
-        valid=np.max(ink.sum(axis=-1),axis=1)<=limit
-        return np.where(valid,cost,np.inf)
+        candidates = np.asarray(candidates,dtype=np.uint8).reshape(-1,count,3)
+        keys = [row.tobytes() for row in candidates]
+        missing = [i for i,key in enumerate(keys) if key not in scores_by_stops]
+        if missing:
+            inputs = np.rint(np.stack([_curve(candidates[i],sample_t) for i in missing]))
+            rows = inputs.reshape(-1,3)
+            _, first, lookup = np.unique(_rgb_codes(rows), return_index=True, return_inverse=True)
+            predicted, ink = forward(rows[first])
+            predicted = predicted[lookup.reshape(-1)].reshape(-1,33,3)
+            ink_totals = ink.sum(axis=1)[lookup.reshape(-1)].reshape(-1,33)
+            delta = np.linalg.norm(rgb_to_lab(predicted) - target_lab, axis=-1)
+            squared = delta ** 2
+            costs = np.average(squared,axis=1,weights=weights) + .2 * np.max(squared,axis=1)
+            feasible_costs = np.where(ink_totals.max(axis=1) <= limit, costs, np.inf)
+            scores_by_stops.update((keys[i],cost) for i,cost in zip(missing,feasible_costs))
+        return np.asarray([scores_by_stops[key] for key in keys])
+
     def fit(seeds,count):
         seeds=np.clip(np.rint(seeds),0,255).astype(int).reshape(-1,count*3);scores=score(seeds,count)
         current=seeds[int(np.argmin(scores))];best=float(np.min(scores))
@@ -202,7 +223,8 @@ def inverse_gradient(filename,payload,document):
         stops=np.clip(np.rint(stops),0,255).astype(int).reshape(-1,3)
         # Verify every quantized RGB state, rather than only 513 sample points.
         for _ in range(256):
-            _,fine_ink=forward(_quantized_ramp(stops))
+            states = _quantized_ramp(stops)
+            fine_ink = np.asarray(ImageCms.applyTransform(image(states), predictor.to_ink)).reshape(-1,4)
             if int(fine_ink.sum(axis=1).max())<=limit:break
             stops=np.minimum(stops+1,255)
         else:raise ValueError('그라데이션 전체 구간에서 잉크량 제한을 만족하는 후보를 찾지 못했습니다.')
@@ -234,7 +256,7 @@ def inverse_gradient(filename,payload,document):
         alternatives.extend([result(feasible),result(fit([feasible],2))])
     two=min(alternatives,key=final_cost);three=None
     if (two['mean_delta_e76']>3 or two['max_delta_e76']>6) and analysis['spatial_residual_delta_e76']<=5:
-        middle=inverse_color({'rgb':target[16].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document)['rgb_result']['input_rgb']
+        middle=inverse_color({'rgb':target[16].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document,predictor=predictor)['rgb_result']['input_rgb']
         seed3=[two['stops'][0]['input_rgb'],middle,two['stops'][1]['input_rgb']]
         # A two-stop fit can move both endpoints far from their target colors
         # while compromising for a bright/dark middle. Retain that candidate,
@@ -260,8 +282,9 @@ def inverse_gradient(filename,payload,document):
         input_pixels=np.clip(np.rint(_curve([s['input_rgb'] for s in record['stops']],t.reshape(-1))),0,255).astype(np.uint8).reshape(ph,pw,3)
         # Forward each distinct stored RGB code once. A full preview can have
         # 210,000 pixels but only a few hundred different ramp colors.
-        states, lookup = np.unique(input_pixels.reshape(-1,3), axis=0, return_inverse=True)
-        predicted,actual_ink=forward(states)
+        rows = input_pixels.reshape(-1,3)
+        _, first, lookup = np.unique(_rgb_codes(rows), return_index=True, return_inverse=True)
+        predicted,actual_ink=forward(rows[first])
         actual_max=int(actual_ink.sum(axis=1).max())
         if actual_max>limit:raise ValueError('저장 이미지의 잉크량 검증에 실패했습니다. 결과를 사용하지 마세요.')
         output_pixels=predicted[lookup.reshape(-1)].astype(np.uint8).reshape(ph,pw,3)
