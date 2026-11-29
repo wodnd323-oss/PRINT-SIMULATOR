@@ -65,7 +65,7 @@ function renderGradientResult(){
   $('gradientInputPreview').src=assetURL(record.input_preview);$('gradientInputPreview').alt=label+' 입력용 그라데이션';
   $('gradientOutputPreview').src=assetURL(record.predicted_preview);$('gradientOutputPreview').alt=label+' 추천의 인쇄 예상색';
   $('gradientInputSummary').textContent='선택한 '+label+' 입력색을 넣은 화면 보기';
-  $('gradientStatistics').textContent='선택: '+label+' · 33개 표본 평균 ΔE76 '+record.mean_delta_e76+' / 표본 최대 '+record.max_delta_e76+' · 전체 구간 최대 잉크량 '+record.max_ink_percent+'% · '+predictionModeLabel(result)+' · '+correctionLabel(result);
+  $('gradientStatistics').textContent='선택: '+label+' · 33개 표본 평균 ΔE76 '+record.mean_delta_e76+' / 표본 최대 '+record.max_delta_e76+' · 전체 구간 최대 잉크량 '+record.max_ink_percent+'% · '+predictionModeLabel(result)+' · '+correctionLabel(result)+(record.saved_png_mean_delta_e76!==undefined?' · 저장 PNG 전체 평균 ΔE76 '+Number(record.saved_png_mean_delta_e76).toFixed(2)+' / 최대 '+Number(record.saved_png_max_delta_e76).toFixed(2):'');
   $('gradientSupport').textContent=gradientSupportLines(record,result).join('\n');
   const notes=['목표색의 FOGRA39 색역 경고 표본 '+result.icc_gamut_warning_percent+'%. 모델 잔여 색차와는 별도이며, 경고 없음도 실제 4도 재현을 보장하지 않습니다.'];
   if(result.analysis.flat_image)notes.push('단색에 가까워 방향 수치의 의미가 작습니다.');
