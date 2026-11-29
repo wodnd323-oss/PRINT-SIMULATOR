@@ -141,7 +141,8 @@ def main():
         except ValueError:
             bounds_rejected = True
 
-        doc = {"anchors": []}
+        doc = {"radius": 100, "anchors": [{"source_rgb": [98, 132, 168],
+                                           "target_rgb": [98, 132, 168]}]}
         batch_sizes = []
         original_forward = Predictor.forward
 
@@ -166,7 +167,15 @@ def main():
         ink = Predictor(doc, 0, "photo").forward(rgb_codes)[2]
         assert int(ink.sum(axis=1).max()) * 100 / 255 == record["saved_png_max_ink_percent"]
         assert abs(result["analysis"]["css_angle"] - 135) < 1
-        checks = {"square_export_preserves_aspect": width == height,
+        gray = root / "neutral.png"
+        save_srgb(Image.new("RGB", (32, 8), (160, 160, 160)), gray)
+        neutral = gradient.inverse_gradient(gray, {"strength": 0, "tac": 400}, doc)
+        assert neutral["two_stop"]["reference_support"]["chromatic_samples"] == 0
+        support = record["reference_support"]
+        assert support["extrapolated_percent"] == 0 and support["transition_samples"] > 0
+        checks = {"custom_radius_report": result["extrapolated_sample_percent"] == 0,
+                  "neutral_report": neutral["extrapolated_sample_percent"] is None,
+                  "square_export_preserves_aspect": width == height,
                   "line_uses_nearest_rgb_code": line_matches,
                   "source_pixel_center_bounds": bounds_rejected,
                   "avoids_full_preview_forward": max(batch_sizes) < width * height}
