@@ -1,11 +1,11 @@
 """HARDYS local print/photo comparison app. Binds to loopback only."""
-import math,copy
+import math,copy,io,shutil,tempfile
 import argparse,concurrent.futures,datetime,hashlib,http.server,json,mimetypes,os,pathlib,secrets,socket,sys,threading,time,traceback,urllib.parse,webbrowser
 from PIL import Image,ImageCms
 from pypdf import PdfReader
 from color_model import PhotoModel,read_srgb,save_srgb,SRGB
 BASE=pathlib.Path(__file__).resolve().parent
-from startup_state import BUILD,REVISION,ROOT_ID,publish,publish_active
+from startup_state import BUILD,REVISION,ROOT_ID,atomic_json,publish,publish_active
 STARTUP_ID=None
 for name in ['state','state/history','uploads','renders','exports','assets/user_photos']:(BASE/name).mkdir(parents=True,exist_ok=True)
 MODEL_PATH=BASE/'state/calibration.json'
@@ -17,7 +17,7 @@ MAX_UPLOAD=220*1024*1024
 
 def load_json(path):return json.loads(path.read_text('utf8'))
 def write_json(path,obj):
-    temp=path.with_suffix('.tmp');temp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf8');temp.replace(path)
+    atomic_json(path, obj)
 def validate_model(doc):
     if not isinstance(doc,dict) or doc.get('pipeline')!=PIPELINE or doc.get('schema_version')!=11:
         raise ValueError('이전 보정은 입력 처리 방식이 다릅니다. v11 기준을 사용하거나 새 원본에서 다시 표본을 선택해 주세요.')
@@ -25,6 +25,8 @@ def validate_model(doc):
     if not isinstance(anchors,list) or len(anchors)>128:raise ValueError('기준점은 최대 128개입니다.')
     for a in anchors:
         if not isinstance(a,dict):raise ValueError('기준점 형식을 확인해 주세요.')
+        if 'enabled' in a and not isinstance(a['enabled'], bool):
+            raise ValueError('기준점 사용 여부는 true 또는 false여야 합니다.')
         for key in ('source_rgb','target_rgb'):
             color=a.get(key)
             if not isinstance(color,list) or len(color)!=3 or any(type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=255 for v in color):raise ValueError('기준점 RGB는 유한한 0~255 숫자 3개여야 합니다.')
@@ -49,37 +51,75 @@ def initialize_model():
 def model_doc():
     with LOCK:return validate_model(load_json(MODEL_PATH))
 
-def render_records():
+def render_records(current_revision=True):
     records=[]
     for p in (BASE/'renders').glob('*/record.json'):
         try:
             record=load_json(p)
-            if isinstance(record,dict) and record.get('pipeline')==PIPELINE and record.get('render_revision')==REVISION and isinstance(record.get('pages'),list) and record['pages'] and all(isinstance(page,dict) and 'source' in page for page in record['pages']):records.append(record)
+            if isinstance(record,dict) and record.get('pipeline')==PIPELINE and (not current_revision or record.get('render_revision')==REVISION) and isinstance(record.get('pages'),list) and record['pages'] and all(isinstance(page,dict) and 'source' in page for page in record['pages']):records.append(record)
         except (OSError,ValueError,TypeError,KeyError):continue
     return records
 
 initialize_model()
+def public_file(name, allowed):
+    if not isinstance(name, str) or not name:
+        raise ValueError('파일 경로를 확인해 주세요.')
+    path = (BASE / name).resolve()
+    relative = path.relative_to(BASE)
+    if not relative.parts or relative.parts[0] not in allowed or not path.is_file():
+        raise ValueError('파일을 찾을 수 없습니다.')
+    return path
+
+
 def safe_asset(name):
-    p=(BASE/name).resolve()
-    if not p.is_relative_to(BASE) or p.parts[len(BASE.parts)] not in ['assets','renders','exports'] or not p.is_file():raise ValueError('이미지 경로가 올바르지 않습니다.')
-    return p
-def sample_asset(asset,xy):
+    return public_file(name, {'assets', 'renders', 'exports'})
+
+
+def sample_rgb(image, xy):
     import numpy as np
-    im,_=read_srgb(safe_asset(asset))
-    if not isinstance(xy,list) or len(xy)!=2 or any(type(v) is not int for v in xy):
+    if not isinstance(xy, list) or len(xy) != 2 or any(type(v) is not int for v in xy):
         raise ValueError('기준점 좌표를 확인해 주세요.')
-    x,y=xy
-    if not(0<=x<im.width and 0<=y<im.height):raise ValueError('이미지 안쪽을 선택해 주세요.')
-    pixels=np.asarray(im.crop((max(0,x-3),max(0,y-3),min(im.width,x+4),min(im.height,y+4)))).reshape(-1,3)
-    return {'rgb':np.rint(np.median(pixels,axis=0)).astype(int).tolist(),'xy':[x,y],'asset':asset}
+    x, y = xy
+    if not (0 <= x < image.width and 0 <= y < image.height):
+        raise ValueError('이미지 안쪽을 선택해 주세요.')
+    region = (max(0, x-3), max(0, y-3), min(image.width, x+4), min(image.height, y+4))
+    pixels = np.asarray(image.crop(region)).reshape(-1, 3)
+    return np.rint(np.median(pixels, axis=0)).astype(int).tolist()
+
+
+def sample_asset(asset, xy):
+    image, _ = read_srgb(safe_asset(asset))
+    with image:
+        return {'rgb': sample_rgb(image, xy), 'xy': xy, 'asset': asset}
+
 
 def validate_sample_provenance(doc):
-    for anchor in doc['anchors']:
-        if anchor.get('sample_method')!='median7x7_srgb_v1':continue
-        for side,asset_key in [('source','reference_asset'),('target','photo_asset')]:
-            actual=sample_asset(anchor.get(asset_key,''),anchor.get(side+'_xy'))
-            if actual['rgb']!=anchor[side+'_rgb']:
-                raise ValueError('기준점의 색·좌표·원본 파일이 일치하지 않습니다. 해당 위치를 다시 선택해 주세요.')
+    samples = [a for a in doc['anchors'] if a.get('sample_method') == 'median7x7_srgb_v1']
+    if not samples:
+        return
+    catalog = load_json(BASE / 'catalog.json')
+    # Historical source records remain valid references for saved calibrations.
+    records = catalog['cases'] + render_records(current_revision=False)
+    sources = {page['source'] for record in records for page in record['pages'] if 'source' in page}
+    positions = {}
+    for anchor in samples:
+        source = anchor.get('reference_asset')
+        photo = anchor.get('photo_asset')
+        if not isinstance(source, str) or source not in sources:
+            raise ValueError('기준점의 원본 파일을 확인해 주세요.')
+        photo_path = safe_asset(photo)
+        if photo != catalog['photo'] and photo_path.parent != BASE / 'assets' / 'user_photos':
+            raise ValueError('기준점의 실물 기준 사진을 확인해 주세요.')
+        for asset, side in ((source, 'source'), (photo, 'target')):
+            positions.setdefault(asset, []).append((anchor.get(side+'_xy'), anchor[side+'_rgb']))
+    # Decode each full image once, without keeping all referenced images in memory.
+    for asset, values in positions.items():
+        image, _ = read_srgb(safe_asset(asset))
+        with image:
+            for xy, rgb in values:
+                if sample_rgb(image, xy) != rgb:
+                    raise ValueError('기준점의 색·좌표·원본 파일이 일치하지 않습니다. 해당 위치를 다시 선택해 주세요.')
+
 
 def source_spaces(reader):
     counts={'DeviceRGB':0,'DeviceCMYK':0,'Separation':0,'ICCBased':0};seen=set()
@@ -103,25 +143,71 @@ def source_spaces(reader):
     for page in reader.pages:walk(page.get('/Resources',{}))
     return counts
 
+MAX_COMPLETED_JOBS = 128
+
+
+def finish_job(job_id, result):
+    with LOCK:
+        JOBS[job_id] = result
+        completed = [key for key, value in JOBS.items() if value['status'] in ('done', 'error') and key != job_id]
+        for key in completed[:max(0, len(completed) + 1 - MAX_COMPLETED_JOBS)]:
+            del JOBS[key]
+
+
 def job_run(job_id,callback):
     with LOCK:JOBS[job_id]={'status':'running'}
     try:
         result=callback()
-        with LOCK:JOBS[job_id]={'status':'done','result':result}
+        finish_job(job_id, {'status':'done','result':result})
     except Exception as error:
-        (BASE/'state/last_error.txt').write_text(traceback.format_exc(),encoding='utf8')
-        with LOCK:JOBS[job_id]={'status':'error','error':str(error)}
+        finish_job(job_id, {'status':'error','error':str(error)})
+        try:
+            (BASE/'state/last_error.txt').write_text(traceback.format_exc(),encoding='utf8')
+        except OSError:
+            pass
 def job(callback):
     identifier=secrets.token_hex(8)
     with LOCK:JOBS[identifier]={'status':'queued'}
     POOL.submit(job_run,identifier,callback)
     return {'job':identifier}
 
-def import_pdf(data,name):
-    if not data.startswith(b'%PDF-'):raise ValueError('PDF 파일을 선택해 주세요.')
-    digest=hashlib.sha256(data).hexdigest();directory=BASE/'renders'/digest[:20];directory.mkdir(exist_ok=True)
-    pdf=BASE/'uploads'/(digest+'.pdf')
-    if not pdf.exists():pdf.write_bytes(data)
+def store_upload(stream, length, suffix, require_pdf=False):
+    """Keep queued uploads on disk and publish only complete files."""
+    uploads = BASE / 'uploads'
+    hasher = hashlib.sha256()
+    fd, name = tempfile.mkstemp(prefix='pending_', suffix='.tmp', dir=uploads)
+    temporary = pathlib.Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as output:
+            remaining = length
+            while remaining:
+                block = stream.read(min(1024 * 1024, remaining))
+                if not block:
+                    raise ValueError('파일 전송이 완료되지 않았습니다. 다시 열어 주세요.')
+                output.write(block)
+                hasher.update(block)
+                remaining -= len(block)
+        if require_pdf:
+            with temporary.open('rb') as source:
+                if source.read(5) != b'%PDF-':
+                    raise ValueError('PDF 파일을 선택해 주세요.')
+        digest = hasher.hexdigest()
+        path = uploads / (digest + suffix)
+        if not path.exists():
+            os.replace(temporary, path)
+        return path, digest
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def import_pdf(data, name):
+    pdf, digest = store_upload(io.BytesIO(data), len(data), '.pdf', require_pdf=True)
+    return render_pdf_upload(pdf, digest, name)
+
+
+def render_pdf_upload(pdf, digest, name):
+    directory = BASE / 'renders' / digest[:20]
+    directory.mkdir(exist_ok=True)
     reader=PdfReader(pdf)
     if reader.is_encrypted and not reader.decrypt(''):raise ValueError('암호가 있는 PDF는 먼저 암호를 해제해 주세요.')
     if len(reader.pages)>50:raise ValueError('한 번에 50페이지 이하의 PDF를 선택해 주세요.')
@@ -136,13 +222,27 @@ def import_pdf(data,name):
     return record
 
 def import_rgb(data,name):
-    digest=hashlib.sha256(data).hexdigest();p=BASE/'uploads'/(digest+pathlib.Path(name).suffix.lower());p.write_bytes(data)
+    path, digest = store_upload(io.BytesIO(data), len(data), pathlib.Path(name).suffix.lower())
+    return render_rgb_upload(path, digest, name)
+
+
+def render_rgb_upload(p, digest, name):
     out=BASE/'renders'/('rgb_'+digest[:16])
     from proof_rgb_image import proof_image
     proof_image(p,out)
     prefix=out.relative_to(BASE).as_posix();info=load_json(out/'gamut_info.json')
     record={'id':'rgb_'+digest[:16],'name':name,'source':name,'kind':'rgb','pipeline':PIPELINE,'render_revision':REVISION,'source_sha256':digest,'page_count':1,'pages':[{'relative':f'{prefix}/RGB_softproof.png','paper':f'{prefix}/RGB_softproof.png','TAC300':f'{prefix}/RGB_gamut_warning.png','rgb':f'{prefix}/RGB_reference.png','source':f'{prefix}/RGB_reference.png'}],'profile':'CoatedFOGRA39.icc','gamut_info':info}
     write_json(out/'record.json',record);return record
+
+def publish_png(image, path):
+    handle, name = tempfile.mkstemp(prefix='pending_', suffix='.png', dir=path.parent)
+    os.close(handle)
+    try:
+        save_srgb(image, pathlib.Path(name))
+        os.replace(name, path)
+    finally:
+        pathlib.Path(name).unlink(missing_ok=True)
+
 
 def preview(payload):
     asset=str(payload['asset'])
@@ -153,21 +253,34 @@ def preview(payload):
     p=safe_asset(asset);strength=float(payload.get('strength',1))
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('반영 강도는 0~1 사이의 유한한 숫자여야 합니다.')
     doc=model_doc();key=hashlib.sha256((PIPELINE+'|'+REVISION+'|'+json.dumps(doc,sort_keys=True)+asset+str(p.stat().st_mtime_ns)+str(strength)).encode()).hexdigest()[:20]
-    out=BASE/'exports'/key;out.mkdir(exist_ok=True);im,_=read_srgb(p);model=PhotoModel(doc)
+    out=BASE/'exports'/key;out.mkdir(exist_ok=True)
     matched=out/'matched.png';overlay=out/'reference_range.png'
-    if not matched.exists():save_srgb(model.apply(im,strength),matched)
-    if not overlay.exists():save_srgb(model.support_overlay(im),overlay)
+    report_path = out/'comparison_info.json'
+    def response(statistics):
+        return {'matched':matched.relative_to(BASE).as_posix(),'range':overlay.relative_to(BASE).as_posix(),
+                'statistics':statistics,'export_name':f'HARDYS_global_estimate_{round(strength*100)}.png'}
+    if matched.is_file() and overlay.is_file() and report_path.is_file():
+        try:
+            saved = load_json(report_path)
+            if saved['input_asset'] == asset and saved['strength'] == strength and 'reference_support' in saved:
+                return response(saved)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    report_path.unlink(missing_ok=True)
+    im,_=read_srgb(p);model=PhotoModel(doc)
+    publish_png(model.apply(im,strength), matched)
+    publish_png(model.support_overlay(im), overlay)
     from reference_support import reference_support
-    support_image=im.copy();support_image.thumbnail((650,650));support=reference_support(model,support_image)
+    im.thumbnail((650,650));support=reference_support(model,im)
     report={'near_reference_percent':support['near_percent'],'transition_percent':support['transition_percent'],'unsupported_percent':support['extrapolated_percent'],'reference_support':support,'meaning':support['meaning']}
     report.update({'model_name':doc.get('name'),'strength':strength,'input_asset':asset,'anchors':len(model.anchors),'photo_match_only':True,'global_extrapolation':True,'fit':model.fit_information()})
-    write_json(out/'comparison_info.json',report)
-    return {'matched':matched.relative_to(BASE).as_posix(),'range':overlay.relative_to(BASE).as_posix(),'statistics':report,'export_name':f'HARDYS_global_estimate_{round(strength*100)}.png'}
+    write_json(report_path,report)
+    return response(report)
 
 def color_sample(payload):
     import math,numpy as np
     from prediction import Predictor,gamut_flags
-    from reference_support import reference_support
+    from reference_support import single_reference_fields
     mode=payload.get('model_mode','photo');strength=float(payload.get('strength',1))
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('Invalid strength')
     if mode=='icc':strength=0.
@@ -180,16 +293,19 @@ def color_sample(payload):
     points=np.rint(np.array([point])*255/100) if kind=='cmyk' else np.rint([point])
     matched,basic,ink=predictor.forward(points,kind.upper())
     rgb=basic[0].tolist() if kind=='cmyk' else points[0].astype(int).tolist()
-    near=float(predictor.model.nearest(basic)[0])
-    return {'input_rgb':rgb,'baseline_rgb':basic[0].tolist(),'matched_rgb':matched[0].tolist(),'cmyk':np.round(ink[0]*100/255,2).tolist(),'near_reference':near<=12,'distance_from_reference':round(near,2),'outside_cmyk_gamut':bool(gamut_flags([rgb])[0]) if kind=='rgb' else None,'strength':strength,'model_mode':mode,'input_cmyk_profile':predictor.input_profile,'global_extrapolation':mode=='photo','reference_support':reference_support(predictor.model,basic) if mode=='photo' else None,'calibration_sha256':calibration_sha256}
+    support = single_reference_fields(predictor.model, basic, mode)
+    return {'input_rgb':rgb,'baseline_rgb':basic[0].tolist(),'matched_rgb':matched[0].tolist(),'cmyk':np.round(ink[0]*100/255,2).tolist(),'outside_cmyk_gamut':bool(gamut_flags([rgb])[0]) if kind=='rgb' else None,'strength':strength,'model_mode':mode,'input_cmyk_profile':predictor.input_profile,'global_extrapolation':mode=='photo',**support,'calibration_sha256':calibration_sha256}
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version='HARDYSLocal/2.0'
     def log_message(self,format,*args):pass
-    def send_bytes(self,data,mime='application/json; charset=utf-8',code=200,extra=None):
-        self.send_response(code);self.send_header('Content-Type',mime);self.send_header('Content-Length',str(len(data)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
+    def send_headers(self,size,mime,code=200,extra=None):
+        self.send_response(code);self.send_header('Content-Type',mime);self.send_header('Content-Length',str(size));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
         for k,v in (extra or {}).items():self.send_header(k,v)
-        self.end_headers();self.wfile.write(data)
+        self.end_headers()
+    def send_bytes(self,data,mime='application/json; charset=utf-8',code=200,extra=None):
+        self.send_headers(len(data),mime,code,extra)
+        self.wfile.write(data)
     def send_json(self,obj,code=200):self.send_bytes(json.dumps(obj,ensure_ascii=False).encode(),code=code)
     def discard_upload(self):
         # Consume a bounded stale-session body before replying, avoiding TCP reset
@@ -226,9 +342,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if route in ['/','/index.html']:
                 data=(BASE/'web/index.html').read_text('utf8').replace('__TOKEN__',TOKEN).replace('__ROOT_ID__',ROOT_ID)
                 return self.send_bytes(data.encode(),'text/html; charset=utf-8')
-            relative=urllib.parse.unquote(route).lstrip('/');p=(BASE/relative).resolve()
-            if not p.is_relative_to(BASE) or not relative.startswith(('web/','assets/','renders/','exports/')) or not p.is_file():return self.send_json({'error':'파일을 찾을 수 없습니다.'},404)
-            return self.send_bytes(p.read_bytes(),mimetypes.guess_type(str(p))[0] or 'application/octet-stream')
+            relative = urllib.parse.unquote(route).lstrip('/')
+            try:
+                p = public_file(relative, {'web', 'assets', 'renders', 'exports'})
+            except (OSError, ValueError):
+                return self.send_json({'error':'파일을 찾을 수 없습니다.'},404)
+            with p.open('rb') as stream:
+                self.send_headers(os.fstat(stream.fileno()).st_size, mimetypes.guess_type(str(p))[0] or 'application/octet-stream')
+                shutil.copyfileobj(stream, self.wfile, 256 * 1024)
         except (BrokenPipeError,ConnectionResetError):pass
         except Exception as e:self.send_json({'error':str(e)},400)
     def do_POST(self):
@@ -242,15 +363,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length=int(self.headers.get('Content-Length','0'))
             if length<0:return self.send_json({'error':'잘못된 요청 크기입니다.'},400)
             if length>MAX_UPLOAD:return self.send_json({'error':'220MB 이하 파일을 선택해 주세요.'},413)
-            data=self.rfile.read(length);url=urllib.parse.urlsplit(self.path);route=url.path;query=urllib.parse.parse_qs(url.query)
+            url=urllib.parse.urlsplit(self.path);route=url.path;query=urllib.parse.parse_qs(url.query)
             name=pathlib.Path(query.get('name',['선택한 파일'])[0]).name
-            if route=='/api/pdf':return self.send_json(job(lambda:import_pdf(data,name)))
-            if route=='/api/rgb':return self.send_json(job(lambda:import_rgb(data,name)))
-            if route=='/api/photo':
+            if route in ('/api/pdf', '/api/rgb', '/api/photo'):
+                suffix = { '/api/pdf': '.pdf', '/api/photo': '.photo' }.get(route, pathlib.Path(name).suffix.lower())
+                path, digest = store_upload(self.rfile, length, suffix, require_pdf=route=='/api/pdf')
+                if route == '/api/pdf':
+                    return self.send_json(job(lambda:render_pdf_upload(path, digest, name)))
+                if route == '/api/rgb':
+                    return self.send_json(job(lambda:render_rgb_upload(path, digest, name)))
                 from proof_rgb_image import read_image_srgb
-                digest=hashlib.sha256(data).hexdigest();p=BASE/'uploads'/(digest+'.photo');p.write_bytes(data);im,info=read_image_srgb(p)
-                im.thumbnail((3000,3000));dest=BASE/'assets/user_photos'/(digest[:20]+'.png');save_srgb(im,dest)
+                im,info=read_image_srgb(path)
+                im.thumbnail((3000,3000));dest=BASE/'assets/user_photos'/(digest[:20]+'.png');publish_png(im,dest)
                 return self.send_json({'photo':dest.relative_to(BASE).as_posix(),'info':info,'name':name})
+            data = self.rfile.read(length)
             payload=json.loads(data or b'{}')
             if route=='/api/shutdown':
                 self.send_json({'stopping':True})
@@ -267,7 +393,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(job(lambda:inverse_gradient(filename,payload,document)))
             if route=='/api/preview':return self.send_json(job(lambda:preview(payload)))
             if route=='/api/pick':
-                return self.send_json(sample_asset(payload['asset'],[int(payload['x']),int(payload['y'])]))
+                return self.send_json(sample_asset(payload['asset'],[payload['x'],payload['y']]))
             if route in ['/api/calibration','/api/reset']:
                 doc=load_json(BASE/'default_calibration.json') if route.endswith('reset') else payload
                 doc=copy.deepcopy(validate_model(doc));validate_sample_provenance(doc);PhotoModel(doc)

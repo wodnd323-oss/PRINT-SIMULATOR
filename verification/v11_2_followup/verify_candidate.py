@@ -21,6 +21,9 @@ def main():
   assert len(row['target_unique_rgb'])>1,row
   assert abs(row['measured_axis'][1])>.99,row
  for name in ('displayed_single_color_roundtrip','stale_calibration_contract','line_reversal_and_physical_angle','target_icc_and_alpha','gradient_stops_predictions_and_tac'):assert geo['tests'][name]['pass'],name
+ thin=geo['tests']['thin_identity']
+ assert thin['actual_stored_png_mean_delta_e76']==thin['actual_stored_png_max_delta_e76']==0,thin
+ assert thin['recommended_stops']==[[5,92,124],[205,30,40]],thin
  checks['IG-01']=geo
  run('tac',[sys.executable,str(root/'inverse_geometry/run_tac_boundary_repro.py')])
  tac=read(root/'inverse_geometry/tac_boundary_results.json')

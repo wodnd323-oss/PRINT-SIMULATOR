@@ -64,9 +64,10 @@ async function main(){
     const old=h.requests.find(x=>x.route==='/api/inverse');old.resolve({job:'old'});await tick();
     const second=canvas.onpointerdown({clientX:150,clientY:60});
     h.requests.filter(x=>x.route==='/api/pick').at(-1).resolve({rgb:[210,220,230],xy:[150,60]});await tick();
+    assert.equal(h.requests.filter(x=>x.route==='/api/inverse').length,1);
+    h.jobs.find(x=>x.job==='old').resolve(inverseResult([10,20,30]));await first;await tick();
     const latest=h.requests.filter(x=>x.route==='/api/inverse').at(-1);assert.notEqual(latest,old);
     latest.resolve({job:'new'});await tick();h.jobs.find(x=>x.job==='new').resolve(inverseResult([210,220,230]));await second;
-    h.jobs.find(x=>x.job==='old').resolve(inverseResult([10,20,30]));await first;
     record('UI-04_latest_inverse',h.$('inverseHex').value==='#d2dce6'&&JSON.stringify(h.state.inverse.target_rgb)==='[210,220,230]'&&!h.$('inverseResult').hidden);
   }
   {
@@ -102,6 +103,85 @@ async function main(){
     h.state.calibration.anchors[0].enabled=false;const retry=h.ctx.saveCalibration();await tick();
     const req=h.requests.filter(x=>x.route==='/api/calibration').at(-1);assert.equal(req.payload.anchors.length,128);req.resolve({calibration:clone(req.payload)});assert.equal(await retry,true);
     record('UI-03_existing_point_can_save',h.state.calibration.anchors[0].enabled===false);
+  }
+  // A direct HEX edit takes priority even while the canvas sample is still in flight.
+  {
+    const h=harness();h.g.asset='assets/target.png';h.g.image={naturalWidth:200,naturalHeight:100};
+    h.$('targetImageTool').value='color';
+    const pick=h.$('targetImageCanvas').onpointerdown({clientX:10,clientY:10}),old=h.requests.at(-1);
+    h.$('inverseHex').value='#D2DCE6';h.$('inverseHex').oninput();
+    h.requests.at(-1).resolve({job:'typed'});await tick();
+    h.jobs.find(j=>j.job==='typed').resolve(inverseResult([210,220,230]));await tick();
+    old.resolve({rgb:[10,20,30],xy:[10,10]});await tick();
+    record('Mixed canvas and HEX use the last user action',h.$('inverseHex').value==='#D2DCE6'&&h.requests.filter(r=>r.route==='/api/inverse').length===1&&!!h.state.inverse);
+    await pick;
+  }
+  {
+    const h=harness(),photo=h.$('photoInput');
+    const upload=name=>photo.onchange({target:{files:[{name:name+'.png',type:'image/png'}]}});
+    const first=upload('first'),last=upload('last');
+    const response=name=>({photo:'assets/'+name+'.png',name,info:{source_profile:'sRGB'}});
+    h.requests[1].resolve(response('last'));await last;
+    record('Busy remains active while the older upload is pending',h.state.busy);
+    h.requests[0].resolve(response('first'));await first;
+    record('Last selected reference photo survives reverse completion',h.state.photo==='assets/last.png'&&!h.state.busy);
+  }
+  {
+    const h=harness();await h.ctx.selectCase('A');h.setAutoPreview(false);
+    h.state.current.pages.push({source:'assets/second.png',relative:'assets/proof.png',TAC300:'assets/ink.png'});
+    const second=h.$('pageSelect').onchange({target:{value:'1'}});
+    await h.$('savePng').onclick();
+    record('Pending page preview cannot export the previous page',h.downloads.length===0&&h.state.preview===null&&h.$('afterImage').hidden);
+    h.requests.at(-1).resolve({job:'page2'});await tick();h.jobs.find(j=>j.job==='page2').resolve(h.preview('assets/second.png'));
+    await second;await h.$('savePng').onclick();
+    record('Page export resumes on its own preview',h.downloads.length===1&&h.fetches.at(-1).includes('second'));
+  }
+  {
+    const h=harness();h.ctx.paintAnchors();
+    const save=h.ctx.saveCalibration(),inverse=h.ctx.runInverse();await tick();
+    record('Inverse waits for pending server calibration',!h.requests.some(r=>r.route==='/api/inverse'));
+    const req=h.requests.find(r=>r.route==='/api/calibration');req.resolve({calibration:req.payload});await save;await tick();
+    h.requests.find(r=>r.route==='/api/inverse').resolve({job:'confirmed'});await tick();
+    h.jobs.find(j=>j.job==='confirmed').resolve(inverseResult());await inverse;
+    record('Inverse completes after server calibration confirmation',!!h.state.inverse);
+  }
+  {
+    const h=harness(),canvas=h.$('targetImageCanvas');
+    h.g.image={naturalWidth:4000,naturalHeight:2};h.ctx.paintTargetImage();
+    record('Extreme aspect target retains a clickable canvas',canvas.width>0&&canvas.height>0);
+    h.$('targetImageTool').value='rect';canvas.rect={left:0,top:0,width:740,height:1};
+    await canvas.onpointerdown({clientX:0,clientY:0,pointerId:1});canvas.onpointermove({clientX:740,clientY:1});canvas.onpointerup();
+    record('Drag across the full image includes the final pixel',JSON.stringify(h.g.rect)==='[0,0,4000,2]');
+  }
+  {
+    const h=harness(),pending=[];
+    for(let i=0;i<20;i++){
+      h.$('inverseHex').value='#0000'+i.toString(16).padStart(2,'0');
+      pending.push(h.ctx.runInverse());
+    }
+    const requests=()=>h.requests.filter(r=>r.route==='/api/inverse');
+    assert.equal(requests().length,1);
+    requests()[0].resolve({job:'first'});await tick();h.jobs.find(j=>j.job==='first').resolve(inverseResult([0,0,0]));await tick();
+    assert.equal(requests().length,2);assert.equal(requests()[1].payload.rgb[2],19);
+    requests()[1].resolve({job:'last'});await tick();h.jobs.find(j=>j.job==='last').resolve(inverseResult([0,0,19]));await Promise.all(pending);
+    record('20 rapid inverse inputs compute only first and last',requests().length===2&&h.state.inverse.target_rgb[2]===19);
+  }
+  {
+    const h=harness(),pending=[];h.g.asset='target';h.g.image={naturalWidth:200,naturalHeight:100};h.$('targetImageTool').value='color';
+    for(let i=0;i<20;i++)pending.push(h.$('targetImageCanvas').onpointerdown({clientX:i,clientY:10}));
+    const picks=()=>h.requests.filter(r=>r.route==='/api/pick');
+    assert.equal(picks().length,1);picks()[0].resolve({rgb:[0,0,0]});await tick();
+    assert.equal(picks().length,2);assert.equal(picks()[1].payload.x,19);picks()[1].resolve({rgb:[1,2,19]});await tick();
+    h.requests.find(r=>r.route==='/api/inverse').resolve({job:'pick'});await tick();h.jobs.find(j=>j.job==='pick').resolve(inverseResult([1,2,19]));await Promise.all(pending);
+    record('20 rapid canvas clicks require two samples and one inverse',picks().length===2&&h.requests.filter(r=>r.route==='/api/inverse').length===1&&h.state.inverse.target_rgb[2]===19);
+  }
+  {
+    const h=harness(),pending=[];h.setAutoPreview(false);
+    for(let i=0;i<20;i++){h.$('strength').value=String(i);pending.push(h.ctx.refreshPreview());}
+    const previews=()=>h.requests.filter(r=>r.route==='/api/preview');
+    assert.equal(previews().length,1);previews()[0].resolve({job:'initial'});await tick();h.jobs.find(j=>j.job==='initial').resolve(h.preview('initial',0));await tick();
+    assert.equal(previews().length,2);assert.equal(previews()[1].payload.strength,0.19);previews()[1].resolve({job:'latest'});await tick();h.jobs.find(j=>j.job==='latest').resolve(h.preview('latest',0.19));await Promise.all(pending);
+    record('20 rapid preview strengths compute only first and last',previews().length===2&&h.state.preview.statistics.strength===0.19&&!h.state.busy);
   }
   report.completed=true;
 }
