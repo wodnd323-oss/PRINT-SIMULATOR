@@ -34,6 +34,33 @@ def kernel(distance,radius):
     r=np.minimum(np.asarray(distance)/radius,1.)
     return (1-r)**4*(4*r+1)
 
+
+# A 128-anchor calibration needs at most two 2 MiB distance buffers per batch.
+# The sum is evaluated in L*, a*, b* order, as in numpy.linalg.norm(axis=-1).
+_MAX_DISTANCE_CELLS = 262144
+
+def _point_batch_size(ref_count):
+    return min(32768, _MAX_DISTANCE_CELLS // max(ref_count, 1))
+
+def _distances(lab, references):
+    squared = np.subtract(lab[..., 0, None], references[:, 0])
+    np.square(squared, out=squared)
+    work = np.empty_like(squared)
+    for channel in (1, 2):
+        np.subtract(lab[..., channel, None], references[:, channel], out=work)
+        np.square(work, out=work)
+        np.add(squared, work, out=squared)
+    np.sqrt(squared, out=squared)
+    return squared
+
+def _rgb_codes(points):
+    codes = points[:, 0].astype(np.uint32)
+    codes <<= 8
+    codes |= points[:, 1]
+    codes <<= 8
+    codes |= points[:, 2]
+    return codes
+
 class PhotoModel:
     def __init__(self,document):
         self.document=document;self.radius=float(document.get('radius',26));self.max_delta=float(document.get('max_delta',32))
@@ -56,7 +83,7 @@ class PhotoModel:
         rgb=np.asarray(rgb,dtype=np.float64)
         _validate_transform(rgb,strength)
         if not self.anchors or strength==0:return rgb.copy()
-        lab=rgb_to_lab(rgb);distance=np.linalg.norm(lab[...,None,:]-self.source,axis=-1)
+        lab=rgb_to_lab(rgb);distance=_distances(lab,self.source)
         delta=kernel(distance,self.radius)@self.weights
         norm=np.linalg.norm(delta,axis=-1,keepdims=True)
         delta*=np.minimum(1.,self.max_delta/np.maximum(norm,1e-8))
@@ -68,8 +95,14 @@ class PhotoModel:
 
     def nearest(self,rgb):
         if not self.anchors:return np.full(np.asarray(rgb).shape[:-1],999.)
-        lab=rgb_to_lab(rgb)
-        return np.linalg.norm(lab[...,None,:]-self.source,axis=-1).min(axis=-1)
+        points = np.asarray(rgb)
+        flat = points.reshape(-1, 3)
+        result = np.empty(len(flat), dtype=np.float64)
+        batch = _point_batch_size(len(self.source))
+        for start in range(0, len(flat), batch):
+            end = start + batch
+            result[start:end] = _distances(rgb_to_lab(flat[start:end]), self.source).min(axis=1)
+        return result.reshape(points.shape[:-1])
 
     def make_lut(self,strength=1.,size=33):
         axis=np.linspace(0,255,size);b,g,r=np.meshgrid(axis,axis,axis,indexing='ij')
@@ -79,10 +112,30 @@ class PhotoModel:
 
     def apply(self,im,strength=1.):
         if strength==0 or not self.anchors:return im.copy()
-        a=np.asarray(im.convert('RGB'));flat=a.reshape(-1,3);out=np.empty_like(flat)
-        for start in range(0,len(flat),32768):
-            out[start:start+32768]=np.clip(np.rint(self.transform(flat[start:start+32768],strength)),0,255).astype(np.uint8)
-        return Image.fromarray(out.reshape(a.shape))
+        result = Image.new('RGB', im.size)
+        if not im.width or not im.height:
+            return result
+        tile_width = min(im.width, 65536)
+        tile_height = max(1, 65536 // tile_width)
+        for top in range(0, im.height, tile_height):
+            for left in range(0, im.width, tile_width):
+                box = (left, top, min(left + tile_width, im.width), min(top + tile_height, im.height))
+                tile = im.crop(box)
+                if tile.mode != 'RGB':
+                    tile = tile.convert('RGB')
+                pixels = np.asarray(tile)
+                flat = pixels.reshape(-1, 3)
+                # Packaging artwork often repeats the same 8-bit colors. A small
+                # probe avoids sorting all the pixels of a continuous-tone photo.
+                probe = flat[::max(1, len(flat) // 1024)]
+                if np.unique(_rgb_codes(probe)).size * 2 < len(probe):
+                    _, first, indices = np.unique(_rgb_codes(flat), return_index=True, return_inverse=True)
+                    table = np.rint(self.transform(flat[first], strength)).clip(0,255).astype(np.uint8)
+                    converted = table[indices.reshape(-1)]
+                else:
+                    converted = np.rint(self.transform(flat, strength)).clip(0,255).astype(np.uint8)
+                result.paste(Image.fromarray(converted.reshape(pixels.shape)), box)
+        return result
 
     def support(self,im):
         thumb=im.copy();thumb.thumbnail((650,650));a=np.asarray(thumb)
@@ -150,11 +203,24 @@ class GlobalPhotoModel(BoundedPhotoModel):
         return result
 
     def transform(self,rgb,strength=1.):
-        rgb=np.asarray(rgb,dtype=np.float64)
+        points = np.asarray(rgb)
+        if points.ndim == 0 or points.shape[-1] != 3:
+            raise ValueError('RGB 입력은 0~255의 유한한 세 값이어야 합니다.')
+        flat = points.reshape(-1, 3)
+        batch = _point_batch_size(len(self.anchors))
+        if len(flat) <= batch:
+            return self._transform_batch(np.asarray(points, dtype=np.float64), strength)
+        result = np.empty(flat.shape, dtype=np.float64)
+        for start in range(0, len(flat), batch):
+            stop = start + batch
+            result[start:stop] = self._transform_batch(np.asarray(flat[start:stop], dtype=np.float64), strength)
+        return result.reshape(points.shape)
+
+    def _transform_batch(self,rgb,strength):
         _validate_transform(rgb,strength)
         if not self.anchors or strength==0:return rgb.copy()
         lab=rgb_to_lab(rgb);adjusted=self.global_lab(lab)
-        distances=np.linalg.norm(lab[...,None,:]-self.source,axis=-1)
+        distances=_distances(lab,self.source)
         residual=kernel(distances,self.radius)@self.residual_weights
         adjusted+=residual*np.clip((np.linalg.norm(lab[...,1:],axis=-1,keepdims=True)-8)/8,0,1)
         delta=adjusted-lab

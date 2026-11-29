@@ -1,0 +1,58 @@
+name: Gradient review comparison
+on:
+  push:
+    branches: ['review/gradient-20261130']
+    paths: ['.github/workflows/gradient-review.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: a87c6939ed93bedb5f869090c499f038417a6a74
+          path: previous-candidate
+      - name: Check published bundle and extract Windows runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/wodnd323-oss/PRINT-SIMULATOR/releases/download/v11.2/HARDYS_PrintSimulator_v11_2_Full_Install.zip"
+          curl.exe -fL --retry 3 -o v112.zip $url
+          if ($LASTEXITCODE -ne 0) { throw "V11.2 download failed" }
+          if ((Get-FileHash v112.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne "b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b") { throw "V11.2 hash mismatch" }
+          7z x -y -obundle v112.zip | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "V11.2 extraction failed" }
+      - name: Reproduce previous findings and measure prior candidate
+        shell: pwsh
+        run: |
+          $app = (Get-ChildItem bundle -Recurse -File -Filter inverse_gradient.py | Select-Object -First 1).Directory.FullName
+          Copy-Item previous-candidate/source/*.py $app -Force
+          $py = Join-Path $app "runtime/python/python.exe"
+          $test = Resolve-Path verification/v11_2_followup/test_gradient_review.py
+          & $py $test --app $app --expect-before
+          if ($LASTEXITCODE) { throw "Prior reproduction failed" }
+          foreach ($n in @(13,128)) {
+            & $py $test --app $app --benchmark $n --receipt "evidence/before-$n.json"
+            if ($LASTEXITCODE) { throw "Prior benchmark failed" }
+          }
+      - name: Verify current findings, exact outputs and resource measurements
+        shell: pwsh
+        run: |
+          $app = (Get-ChildItem bundle -Recurse -File -Filter inverse_gradient.py | Select-Object -First 1).Directory.FullName
+          Copy-Item source/*.py $app -Force
+          $py = Join-Path $app "runtime/python/python.exe"
+          $test = Resolve-Path verification/v11_2_followup/test_gradient_review.py
+          & $py $test --app $app
+          if ($LASTEXITCODE) { throw "Gradient checks failed" }
+          foreach ($n in @(13,128)) {
+            & $py $test --app $app --benchmark $n --receipt "evidence/after-$n.json" --compare "evidence/before-$n.json"
+            if ($LASTEXITCODE) { throw "Benchmark/oracle failed" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gradient-review
+          path: evidence/
