@@ -1,4 +1,4 @@
-"""Build and check the R2 full install and V11.2 overlay from a pinned original."""
+"""Build and check the R3 full install and V11.2 overlay from a pinned original."""
 import argparse
 import hashlib
 import json
@@ -9,9 +9,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASE_COMMIT = '23074d119fbc48cfbf8b63579634d77642fad5fa'
 BASE_SHA = 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b'
-VERSION = '11.2-followup-20261130-r2'
-PREFIX = 'HARDYS_PrintSimulator_v11_2_Followup_R2/'
-STEM = 'HARDYS_PrintSimulator_v11_2_Followup_20261130_R2'
+VERSION = '11.2-followup-20261130-r3'
+PREFIX = 'HARDYS_PrintSimulator_v11_2_Followup_R3/'
+STEM = 'HARDYS_PrintSimulator_v11_2_Followup_20261130_R3'
 PROTECTED = {'state', 'uploads', 'exports', 'renders', 'runtime'}
 
 def digest(data):
@@ -65,7 +65,7 @@ def main():
     source_commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     manifest = json.loads(product['RELEASE_MANIFEST.json'])
     manifest.update(revision=VERSION, date='2026-11-30', origin_zip_sha256=BASE_SHA,
-                    source_commit=source_commit, origin='V11.2 with R2 follow-up fixes')
+                    source_commit=source_commit, origin='V11.2 with R3 follow-up fixes')
     manifest['files'] = [{'path': name, 'bytes': len(data), 'sha256': digest(data)}
                          for name, data in sorted(product.items()) if name != 'RELEASE_MANIFEST.json']
     product['RELEASE_MANIFEST.json'] = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()

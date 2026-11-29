@@ -1,5 +1,6 @@
 """ICC-aware PNG/JPEG import, print preview, and RGB gamut warning."""
-import io,json,pathlib,sys,struct,tempfile,zlib
+import io,json,pathlib,shutil,sys,struct,tempfile,zlib
+from contextlib import closing
 import numpy as np
 from PIL import Image,ImageCms,ImageOps,UnidentifiedImageError
 from startup_state import REVISION
@@ -246,7 +247,10 @@ def load_source(filename):
         if (im.mode.startswith('I;16') or im.mode=='I') and 'transparency' in metadata:
             # PNG3 11.3.1: test the full native sample before reducing depth.
             alpha=Image.fromarray(np.where(np.asarray(im)==metadata['transparency'],0,255).astype(np.uint8))
-        elif im.mode in ('RGBA','LA','PA') or 'transparency' in im.info:alpha=im.convert('RGBA').getchannel('A')
+        elif im.mode in ('RGBA','LA'):
+            alpha=im.getchannel('A')
+        elif im.mode=='PA' or 'transparency' in im.info:
+            alpha=im.convert('RGBA').getchannel('A')
         native_gray16=(im.mode.startswith('I;16') or im.mode=='I') and space=='GRAY' and converted is None
         if native_gray16:
             # LCMS receives original 16-bit samples; quantize only its output.
@@ -257,7 +261,15 @@ def load_source(filename):
             if converted is None and (im.mode.startswith('I;16') or im.mode=='I'):
                 warnings.append('회색 16비트 입력에 RGB 프로파일/가정을 적용하는 경로는 8비트 정규화를 사용합니다. 원본 정밀도를 모두 보존하지 않습니다.')
                 im=Image.fromarray(np.rint(np.clip(np.asarray(im,dtype=float),0,65535)/257).astype(np.uint8))
-            im=converted if converted is not None else im.convert('L') if space=='GRAY' else im.convert('RGBA').convert('RGB')
+            if converted is not None:
+                im=converted
+            elif space=='GRAY':
+                if im.mode!='L':
+                    im=im.convert('L')
+            elif im.mode=='RGBA':
+                im=im.convert('RGB')
+            elif im.mode!='RGB':
+                im=im.convert('RGBA').convert('RGB')
         if alpha16 is not None or (alpha is not None and alpha.getextrema()!=(255,255)):
             # Explicit display-referred, encoded-sRGB white composite (not linear-light).
             im=ImageCms.profileToProfile(im,source,srgb_profile(),outputMode='RGB',renderingIntent=1,flags=BPC)
@@ -294,30 +306,44 @@ def proof_image(filename,out=None):
     target=ImageCms.getOpenProfile(str(BASE/'icc/CoatedFOGRA39.icc'));srgb=srgb_profile()
     same_cmyk=im.mode=='CMYK' and same_cmyk_characterization(source,target)
     flags=ImageCms.Flags.SOFTPROOFING|ImageCms.Flags.BLACKPOINTCOMPENSATION
-    ref=ImageCms.profileToProfile(im,source,srgb,outputMode='RGB',renderingIntent=1,flags=BPC)
-    if im.mode=='CMYK':
-        # CMYK already describes ink channels. Do not convert via RGB and re-separate it.
-        if same_cmyk:
-            # The display leg retains the simulated ink black. BPC belongs on
-            # source-to-proof separation, not on proof-to-screen display.
-            transform=ImageCms.buildTransformFromOpenProfiles(source,srgb,'CMYK','RGB',renderingIntent=1,flags=0)
-        else:
-            transform=ImageCms.buildProofTransformFromOpenProfiles(source,srgb,target,'CMYK','RGB',renderingIntent=1,proofRenderingIntent=1,flags=flags)
-        normal=ImageCms.applyTransform(im,transform)
-        mask=np.zeros((im.height,im.width),dtype=bool);gamut_applicable=False
+    output_icc=srgb.tobytes()
+    with closing(ImageCms.profileToProfile(im,source,srgb,outputMode='RGB',renderingIntent=1,flags=BPC)) as reference:
+        reference.save(d/'RGB_reference.png',icc_profile=output_icc)
+    gamut_applicable=im.mode!='CMYK'
+    if same_cmyk:
+        # Existing proof inks use the final display transform directly, with BPC off.
+        transform=ImageCms.buildTransformFromOpenProfiles(source,srgb,'CMYK','RGB',renderingIntent=1,flags=0)
     else:
         transform=ImageCms.buildProofTransformFromOpenProfiles(source,srgb,target,im.mode,'RGB',renderingIntent=1,proofRenderingIntent=1,flags=flags)
-        alarm_transform=ImageCms.buildProofTransformFromOpenProfiles(source,srgb,target,im.mode,'RGB',renderingIntent=1,proofRenderingIntent=1,flags=flags|ImageCms.Flags.GAMUTCHECK)
-        normal=ImageCms.applyTransform(im,transform);alarm=ImageCms.applyTransform(im,alarm_transform)
-        mask=np.any(np.asarray(normal)!=np.asarray(alarm),axis=2);gamut_applicable=True
-    marked=np.asarray(normal).copy();marked[mask]=[255,0,255]
-    normal.save(d/'RGB_softproof.png',icc_profile=srgb.tobytes())
-    Image.fromarray(marked).save(d/'RGB_gamut_warning.png',icc_profile=srgb.tobytes())
-    ref.save(d/'RGB_reference.png',icc_profile=srgb.tobytes())
+
+    proof_path=d/'RGB_softproof.png'
+    warning_path=d/'RGB_gamut_warning.png'
+    alarm_count=0
+    with closing(ImageCms.applyTransform(im,transform)) as normal:
+        normal.save(proof_path,icc_profile=output_icc)
+        if gamut_applicable:
+            alarm_transform=ImageCms.buildProofTransformFromOpenProfiles(
+                source,srgb,target,im.mode,'RGB',renderingIntent=1,proofRenderingIntent=1,
+                flags=flags|ImageCms.Flags.GAMUTCHECK)
+            # The same LCMS alarm transform still evaluates every source pixel.
+            # The saved proof is complete, so reuse its RAM for the warning image.
+            rows=max(1,262144//im.width)
+            for top in range(0,im.height,rows):
+                box=(0,top,im.width,min(im.height,top+rows))
+                with closing(im.crop(box)) as strip, closing(ImageCms.applyTransform(strip,alarm_transform)) as alarm, closing(normal.crop(box)) as reference_strip:
+                    mask=np.any(np.asarray(reference_strip)!=np.asarray(alarm),axis=2)
+                count=int(np.count_nonzero(mask))
+                if count:
+                    normal.paste((255,0,255),box,Image.fromarray(mask))
+                    alarm_count+=count
+        if alarm_count:
+            normal.save(warning_path,icc_profile=output_icc)
+        else:
+            shutil.copyfile(proof_path,warning_path)
     report.update({'source':f.name,'render_revision':REVISION,'proof_profile':'Coated FOGRA39 (ISO 12647-2:2004)',
                    'proof_rendering':'source -> FOGRA relative + BPC; FOGRA -> sRGB relative, BPC off to retain simulated ink black',
                    'gamut_check_applicable':gamut_applicable,
-                   'gamut_alarm_percent':round(float(mask.mean()*100),3) if gamut_applicable else None,
+                   'gamut_alarm_percent':round(alarm_count/(im.width*im.height)*100,3) if gamut_applicable else None,
                    'warning':'자주색은 RGB 원본의 인쇄 색역 초과 추정입니다. CMYK 입력에서는 변환 전 RGB 색역을 판정하지 않습니다. 원본 파일은 변경하지 않습니다.'})
     (d/'gamut_info.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
     print(json.dumps(report,ensure_ascii=False));return d

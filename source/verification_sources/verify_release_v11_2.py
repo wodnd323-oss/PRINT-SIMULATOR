@@ -64,8 +64,10 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--native-gs', action='store_true', help='Development comparison only; never a Windows release gate.')
     parser.add_argument('--review-r2', action='store_true', help='Verify the follow-up R2 candidate against the original reference inputs.')
+    parser.add_argument('--review-r3', action='store_true', help='Verify R3 against the original reference inputs.')
     args = parser.parse_args()
-    revision = '11.2-followup-20261130-r2' if args.review_r2 else '11.2'
+    followup = args.review_r2 or args.review_r3
+    revision = '11.2-followup-20261130-r3' if args.review_r3 else ('11.2-followup-20261130-r2' if args.review_r2 else '11.2')
     started = time.monotonic()
     result = {'schema_version': 1, 'revision': revision,
               'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -109,7 +111,7 @@ def main():
                            and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ('REVISION', 'BUILD')}
             need(assignments.get('REVISION') == revision, f'Startup revision is not {revision}.')
             rgb_code = (APP / 'proof_rgb_image.py').read_text(encoding='utf8')
-            if not args.review_r2:
+            if not followup:
                 need(rgb_code.count("'render_revision':'11.2'") == 1, 'Unexpected V11.2 RGB importer metadata.')
             else:
                 # The input reader changed intentionally. Exercise the packaged importer and inspect its output.
@@ -130,12 +132,12 @@ def main():
                     rows[relative] = {'skipped': 'Windows DLL absent in native development copy', 'expected_sha256': expected}
                     continue
                 actual = sha(path)
-                if args.review_r2 and relative == 'color_model.py':
+                if followup and relative == 'color_model.py':
                     rows[relative] = {'actual_sha256': actual, 'reference_sha256': expected,
                                       'validation': 'R2 tiled implementation: paired photo benchmark and math oracle'}
                     continue
                 rows[relative] = {'actual_sha256': actual, 'expected_sha256': expected, 'equal': actual == expected}
-            if not args.review_r2:
+            if not followup:
                 code = (APP / 'proof_rgb_image.py').read_text(encoding='utf8').replace('\r\n', '\n').replace('\r', '\n')
                 need(code.count("'render_revision':'11.2'") == 1, 'Unexpected RGB importer revision metadata.')
                 normalized = code.replace("'render_revision':'11.2'", "'render_revision':'__REVISION__'")

@@ -1,4 +1,4 @@
-name: HARDYS R2 candidate and Windows regression checks
+name: HARDYS R3 candidate and Windows regression checks
 on:
   push:
     branches: [fix/v11.2-eight-regressions-20261130]
@@ -50,8 +50,8 @@ jobs:
           & reaudit_v11_2_20261123/released_app/runtime/python/python.exe packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out candidate
           if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
           Move-Item reaudit_v11_2_20261123/released_app downloads/baseline_app
-          Expand-Archive candidate/HARDYS_PrintSimulator_v11_2_Followup_20261130_R2_Full_Install.zip downloads/candidate
-          Move-Item downloads/candidate/HARDYS_PrintSimulator_v11_2_Followup_R2 reaudit_v11_2_20261123/released_app
+          Expand-Archive candidate/HARDYS_PrintSimulator_v11_2_Followup_20261130_R3_Full_Install.zip downloads/candidate
+          Move-Item downloads/candidate/HARDYS_PrintSimulator_v11_2_Followup_R3 reaudit_v11_2_20261123/released_app
       - name: Rebuild the pinned previous candidate for side-by-side checks
         shell: pwsh
         run: |
@@ -69,6 +69,40 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Prior gradient edge cases did not reproduce' }
           & "$r1/runtime/python/python.exe" verification/v11_2_followup/test_proof_review.py --app $r1 --fixtures reaudit_v11_2_20261123/proof_inputs/inputs --out evidence/r1/proof-review --expect-old
           if ($LASTEXITCODE -ne 0) { throw 'Prior ICC edge cases did not reproduce' }
+      - name: Verify update from R2 and compare optimized outputs with the exact R2 product
+        shell: pwsh
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          $app = (Resolve-Path reaudit_v11_2_20261123/released_app).Path
+          $python = "$app/runtime/python/python.exe"
+          git worktree add --detach downloads/r2-source d0693e997ca4678d30e6ba1d08691c7a28e9463f
+          if ($LASTEXITCODE -ne 0) { throw 'R2 source unavailable' }
+          & $python downloads/r2-source/packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out downloads/r2-zip
+          if ($LASTEXITCODE -ne 0) { throw 'R2 build failed' }
+          $r2zip = (Get-Item downloads/r2-zip/*_Full_Install.zip).FullName
+          $r3zip = (Get-Item candidate/*_Full_Install.zip).FullName
+          $update = (Get-Item candidate/*_Update.zip).FullName
+          & $python verification/v11_2_followup/test_r3_update.py --r2 $r2zip --full $r3zip --patch $update --out evidence/after/r2_upgrade.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 patch parity failed' }
+          Expand-Archive $r2zip downloads/r2
+          $r2 = (Resolve-Path downloads/r2/HARDYS_PrintSimulator_v11_2_Followup_R2).Path
+          $r2python = "$r2/runtime/python/python.exe"
+          & $r2python verification/v11_2_followup/test_r3_equivalence.py --app $r2 --out evidence/r2/equivalence.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 reference collection failed' }
+          & $python verification/v11_2_followup/test_r3_equivalence.py --app $app --out evidence/after/equivalence.json --compare evidence/r2/equivalence.json
+          if ($LASTEXITCODE -ne 0) { throw 'R3 output parity failed' }
+          & $r2python verification/v11_2_followup/test_r3_inverse.py --app $r2 --out evidence/r2/inverse.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 inverse measurement failed' }
+          & $python verification/v11_2_followup/test_r3_inverse.py --app $app --out evidence/after/r3_inverse.json --compare evidence/r2/inverse.json
+          if ($LASTEXITCODE -ne 0) { throw 'Inverse search or pixel-level equivalence failed' }
+          & $python verification/v11_2_followup/test_r3_photo.py --app $app --before $r2 --out evidence/after/r3_image_proof.json
+          if ($LASTEXITCODE -ne 0) { throw 'PNG/JPEG proof equivalence failed' }
+          & $r2python verification/v11_2_followup/test_r3_preview.py --app $r2 --out evidence/r2/preview_strength.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 preview timings failed' }
+          & $python verification/v11_2_followup/test_r3_preview.py --app $app --out evidence/after/preview_strength.json --compare evidence/r2/preview_strength.json
+          if ($LASTEXITCODE -ne 0) { throw 'Preview cache or output equivalence failed' }
       - name: Test the extracted candidate using its bundled Windows Python and Ghostscript
         shell: pwsh
         run: |
@@ -81,8 +115,8 @@ jobs:
           $python = "$app/runtime/python/python.exe"
           & $python verification/v11_2_followup/test_launch_review.py $app
           if ($LASTEXITCODE -ne 0) { throw 'Startup or UI asset verification failed' }
-          & $python "$app/verification_sources/verify_release_v11_2.py" --review-r2 --output evidence/after/native_r2.json
-          if ($LASTEXITCODE -ne 0) { Get-Content evidence/after/native_r2.json; throw 'Native proof gate failed' }
+          & $python "$app/verification_sources/verify_release_v11_2.py" --review-r3 --output evidence/after/native_r3.json
+          if ($LASTEXITCODE -ne 0) { Get-Content evidence/after/native_r3.json; throw 'Native proof gate failed' }
           & $python "$app/verification_sources/verify_math_v11.py" $app
           if ($LASTEXITCODE -ne 0) { throw 'Forward/inverse math regression' }
           Copy-Item "$app/state/verification_math_v11.json" evidence/after/
@@ -123,13 +157,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force candidate | Out-Null
-          git archive --format=zip --output=candidate/HARDYS_Source_Work_20261130_R2.zip HEAD source packaging verification reaudit_v11_2_20261123 .github
+          git archive --format=zip --output=candidate/HARDYS_Source_Work_20261130_R3.zip HEAD source packaging verification reaudit_v11_2_20261123 .github
           if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
-          Copy-Item source/web/followup_20261130_r2.html candidate/HARDYS_Followup_20261130_R2_KO.html
+          Copy-Item source/web/followup_20261130_r3.html candidate/HARDYS_Followup_20261130_R3_KO.html
       - name: Publish a small download for existing V11.2 installations
         uses: actions/upload-artifact@v4
         with:
-          name: hardys-r2-update-${{ github.run_id }}-${{ github.run_attempt }}
+          name: hardys-r3-update-${{ github.run_id }}-${{ github.run_attempt }}
           compression-level: 0
           retention-days: 90
           path: |
@@ -139,7 +173,7 @@ jobs:
       - name: Preserve verified archives and evidence
         uses: actions/upload-artifact@v4
         with:
-          name: hardys-r2-${{ github.run_id }}-${{ github.run_attempt }}
+          name: hardys-r3-${{ github.run_id }}-${{ github.run_attempt }}
           compression-level: 0
           retention-days: 90
           path: |
@@ -153,7 +187,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: hardys-r2-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          name: hardys-r3-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             evidence/
             verification/v11_2_followup/ui_state_results.json
