@@ -1,9 +1,9 @@
 """Read a target gradient and jointly fit printable RGB gradient stops."""
 import hashlib,json,math,pathlib,itertools
 import numpy as np
-from PIL import Image,ImageCms
-from color_model import PhotoModel,SRGB,rgb_to_lab,save_srgb
-from inverse_color import inverse_color,_image
+from PIL import Image
+from color_model import rgb_to_lab,save_srgb
+from inverse_color import inverse_color,ink_code_limit
 from proof_rgb_image import read_image_srgb
 from reference_support import reference_support
 BASE=pathlib.Path(__file__).resolve().parent
@@ -40,6 +40,20 @@ def _quantized_ramp(stops):
             segments.append(np.array(list(itertools.product(*choices)),dtype=int))
     return np.unique(np.vstack(segments),axis=0)
 
+def _preview_size(width, height):
+    """Keep the sampled rectangle's proportions within the preview pixel budget."""
+    budget = 700 * 300
+    if width * height <= budget:
+        return width, height
+    short, long = sorted((width, height))
+    scale = math.sqrt(budget / (width * height))
+    # A one-dimensional stripe must retain its short-axis detail. When
+    # keeping those rows would exceed the budget, reduce the long axis.
+    short_out = max(min(short, 33), round(short * scale))
+    long_out = min(long, round(long * short_out / short), budget // short_out)
+    return (long_out, short_out) if width >= height else (short_out, long_out)
+
+
 def _analyze(filename,payload):
     im,_=read_image_srgb(filename)
     w,h=im.size;line=payload.get('line');rect=payload.get('rect')
@@ -47,13 +61,15 @@ def _analyze(filename,payload):
     if line is not None:
         p=np.asarray(line,dtype=float)
         if p.shape!=(2,2) or not np.isfinite(p).all() or np.linalg.norm(p[1]-p[0])<4:raise ValueError('그라데이션의 서로 떨어진 두 위치를 선택해 주세요.')
-        if (p[:,0]<0).any() or (p[:,0]>=w).any() or (p[:,1]<0).any() or (p[:,1]>=h).any():raise ValueError('선택 위치가 이미지 밖에 있습니다.')
+        if (p[:,0]<0).any() or (p[:,0]>w-1).any() or (p[:,1]<0).any() or (p[:,1]>h-1).any():raise ValueError('선택 위치가 이미지 밖에 있습니다.')
         colors=[]
         for t in np.linspace(0,1,33):
             x,y=np.rint(p[0]*(1-t)+p[1]*t).astype(int)
             patch=np.asarray(im.crop((max(0,x-2),max(0,y-2),min(w,x+3),min(h,y+3)))).reshape(-1,3)
             colors.append(np.median(patch,axis=0))
-        target=np.rint(colors).astype(int);axis=np.array([1.,0.]);preview=Image.fromarray(np.tile(_curve(target,np.linspace(0,1,700)).astype(np.uint8)[None,:,:],(180,1,1)))
+        target=np.rint(colors).astype(int);axis=np.array([1.,0.])
+        stripe=np.rint(_curve(target,np.linspace(0,1,700))).astype(np.uint8)
+        preview=Image.fromarray(np.tile(stripe[None,:,:],(180,1,1)))
         info={'selection':'line','start_label':'선택한 1번 위치','end_label':'선택한 2번 위치','direction':'선택한 1번 → 2번 위치','style':'선택한 두 위치의 방향','css_angle':None,'source_points':p.tolist(),'spatial_residual_delta_e76':0}
         dx,dy=p[1]-p[0]
         info.update(geometry)
@@ -133,8 +149,10 @@ def _analyze(filename,payload):
     info={'selection':'rect' if rect is not None else 'auto','rect':bounds,'start_label':start,'end_label':end,'direction':start+' → '+end,'style':style,'css_angle':round(angle,1),'orientation_method':orientation_method,'spatial_residual_delta_e76':round(residual,2),'flat_image':bool(np.max(np.std(pixels,axis=0))<=1)}
     info.update(geometry)
     info['rect_coordinate_convention']='left, top inclusive; right, bottom exclusive'
-    preview=crop.resize((min(crop.width,700),min(crop.height,300)),Image.Resampling.BOX)
-    info['preview_sampling']='axes capped independently; short-axis pixels preserved'
+    size = _preview_size(*crop.size)
+    preview = crop if size == crop.size else crop.resize(size, Image.Resampling.BOX)
+    info['preview_size'] = list(size)
+    info['preview_sampling'] = 'aspect-preserving within pixel budget; at least 33 short-axis samples or original short axis if smaller'
     return target,axis,preview,info
 
 def inverse_gradient(filename,payload,document):
@@ -142,11 +160,12 @@ def inverse_gradient(filename,payload,document):
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('반영 강도는 0~1 사이여야 합니다.')
     if not math.isfinite(tac) or not 100<=tac<=400:raise ValueError('잉크량 상한은 100~400%여야 합니다.')
     target,axis,target_preview,analysis=_analyze(filename,payload)
-    model=PhotoModel(document);limit=math.floor(tac*255/100+1e-8)
+    limit=ink_code_limit(tac)
     from prediction import Predictor,gamut_flags
     mode=payload.get('model_mode','photo')
     if mode=='icc':strength=0.
     predictor=Predictor(document,strength,mode)
+    model=predictor.model
     def forward(points):
         predicted,baseline,values=predictor.forward(points,'RGB')
         return predicted,values
@@ -231,7 +250,7 @@ def inverse_gradient(filename,payload,document):
         alternatives=[result(fit([start],3)) for start in starts]
         constant=min(alternatives,key=final_cost)
         if constant['mean_delta_e76']<two['mean_delta_e76']-.35:three=constant
-    key=hashlib.sha256((json.dumps(payload,sort_keys=True)+json.dumps(document,sort_keys=True)+str(pathlib.Path(filename).stat().st_mtime_ns)).encode()).hexdigest()[:20]
+    key=hashlib.sha256(('gradient-export-v2\0'+json.dumps(payload,sort_keys=True)+json.dumps(document,sort_keys=True)+str(pathlib.Path(filename).stat().st_mtime_ns)).encode()).hexdigest()[:20]
     out=BASE/'exports'/('gradient_'+key);out.mkdir(exist_ok=True)
     save_srgb(target_preview,out/'target.png')
     ph,pw=target_preview.height,target_preview.width
@@ -239,10 +258,13 @@ def inverse_gradient(filename,payload,document):
     t=(xx*axis[0]+yy*axis[1]-np.minimum(axis,0).sum())/np.abs(axis).sum()
     def previews(record,name):
         input_pixels=np.clip(np.rint(_curve([s['input_rgb'] for s in record['stops']],t.reshape(-1))),0,255).astype(np.uint8).reshape(ph,pw,3)
-        predicted,actual_ink=forward(input_pixels.reshape(-1,3))
+        # Forward each distinct stored RGB code once. A full preview can have
+        # 210,000 pixels but only a few hundred different ramp colors.
+        states, lookup = np.unique(input_pixels.reshape(-1,3), axis=0, return_inverse=True)
+        predicted,actual_ink=forward(states)
         actual_max=int(actual_ink.sum(axis=1).max())
         if actual_max>limit:raise ValueError('저장 이미지의 잉크량 검증에 실패했습니다. 결과를 사용하지 마세요.')
-        output_pixels=predicted.astype(np.uint8).reshape(ph,pw,3)
+        output_pixels=predicted[lookup.reshape(-1)].astype(np.uint8).reshape(ph,pw,3)
         errors=np.linalg.norm(rgb_to_lab(output_pixels)-rgb_to_lab(np.asarray(target_preview)),axis=-1)
         record['saved_png_max_ink_percent']=float(actual_max*100/255)
         record['saved_png_mean_delta_e76']=float(errors.mean())
