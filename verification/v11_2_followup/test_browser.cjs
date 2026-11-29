@@ -4,13 +4,15 @@ const app=path.resolve(process.argv[2]),out=path.resolve(process.argv[3]);fs.mkd
 const python=path.join(app,'runtime/python/python.exe'),fixture=path.join(out,'target.png');
 cp.execFileSync(python,['-c', "from PIL import Image; import sys; im=Image.new('RGB',(200,100),(10,20,30));im.paste((210,220,230),(100,0,200,100));im.save(sys.argv[1])",fixture]);
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
-const server=cp.spawn(python,[path.join(app,'background_server.py'),'--no-open','--port','0'],{cwd:app,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
+const startupId=require('crypto').randomBytes(16).toString('hex');
+const server=cp.spawn(python,[path.join(app,'background_server.py'),'--no-open','--port','0','--startup-id',startupId],{cwd:app,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
 let logs='';server.stdout.on('data',b=>logs+=b);server.stderr.on('data',b=>logs+=b);
 let browser,report={passed:[],all_pass:false};
 async function main(){
- let url;for(let n=0;n<120;n++){const logFile=path.join(app,'state/server.log');if(fs.existsSync(logFile))logs=fs.readFileSync(logFile,'utf8');const m=logs.match(/LOCAL_URL (http:\/\/[^\s]+)/);if(m){url=m[1];break;}if(server.exitCode!==null)throw Error(logs);await delay(250);}
+ let url;for(let n=0;n<120;n++){const logFile=path.join(app,'state','startup_'+startupId+'.log');if(fs.existsSync(logFile))logs=fs.readFileSync(logFile,'utf8');const m=logs.match(/LOCAL_URL (http:\/\/[^\s]+)/);if(m){url=m[1];break;}if(server.exitCode!==null)throw Error(logs);await delay(250);}
  assert(url,'Server startup');
  browser=await chromium.launch({headless:true});const page=await browser.newPage({viewport:{width:1500,height:1000}});
+ const scriptErrors=[];page.on('pageerror',err=>scriptErrors.push(String(err)));
  await page.goto(url);await page.waitForFunction(()=>state.preview&&!state.busy);
  await page.locator('#inverseDialogBtn').click();await page.locator('#targetImageInput').setInputFiles(fixture);
  await page.waitForFunction(()=>gradientState.image&&!gradientState.uploading);await page.locator('#targetImageTool').selectOption('color');
@@ -51,6 +53,20 @@ async function main(){
  assert.equal(await page.locator('#inverseHex').inputValue(),'#ABCDEF');
  await page.unroute('**/api/pick');report.passed.push('Typed target supersedes a delayed real canvas sample');
  await page.locator('#closeInverse').click();
+ // Exercise the real image paste event and viewer controls on the imported image.
+ const png=fs.readFileSync(fixture).toString('base64');
+ await page.evaluate(encoded=>{
+  const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+  const transfer=new DataTransfer();transfer.items.add(new File([bytes],'case7-sample.png',{type:'image/png'}));
+  document.body.dispatchEvent(new ClipboardEvent('paste',{clipboardData:transfer,bubbles:true,cancelable:true}));
+ },png);
+ await page.waitForFunction(()=>$('pasteImageMessage').textContent.includes('완료')&&!state.busy&&state.current?.kind==='rgb');
+ await page.waitForFunction(()=>$('beforeImage').naturalWidth>0);
+ await page.locator('#viewerZoomIn').click();
+ assert.equal(await page.locator('#zoomSelect').inputValue()==='fit',false);
+ await page.locator('#viewerFit').click();
+ assert.equal(await page.locator('#zoomSelect').inputValue(),'fit');
+ report.passed.push('Clipboard image paste event imports a PNG; zoom and fit use the real viewer');
  // A pending color pick must not cross source navigation.
  await page.locator('#rgbInput').setInputFiles(fixture);await page.waitForFunction(()=>!state.busy&&state.current?.kind==='rgb');
  await page.locator('#calibrationPanel > summary').click();await page.locator('#pickMode').check();
@@ -101,6 +117,7 @@ async function main(){
  await page.reload();await page.waitForFunction(()=>state.preview&&!state.busy);assert.equal(await page.evaluate(()=>state.calibration.anchors.length),128);
  report.passed.push('UI-03 server rejection rollback, edit and reload');
  await page.screenshot({path:path.join(out,'calibration-after-rejection.png'),fullPage:true});
+ assert.deepEqual(scriptErrors,[]);
  report.all_pass=true;
 }
 main().catch(e=>{report.error=e.stack;process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();server.kill();fs.writeFileSync(path.join(out,'browser.json'),JSON.stringify(report,null,2));fs.writeFileSync(path.join(out,'server.log'),logs);console.log(JSON.stringify(report));});

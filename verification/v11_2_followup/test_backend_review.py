@@ -1,6 +1,6 @@
 """Run with the extracted candidate's bundled Python and app directory."""
 import concurrent.futures
-import contextlib
+from http.client import HTTPConnection
 import copy
 import json
 import hashlib
@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import urllib.request
+from urllib.parse import urlsplit
 from unittest.mock import patch
 
 APP = Path(sys.argv.pop(1)).resolve()
@@ -155,11 +155,17 @@ class BackendReview(unittest.TestCase):
             self.assertIsNotNone(launch.probe(next(iter(urls))))
         finally:
             for url in urls:
-                with contextlib.closing(urllib.request.urlopen(url + '/api/session', timeout=5)) as response:
-                    token = json.load(response)['token']
-                request = urllib.request.Request(url + '/api/shutdown', data=b'{}', headers={'X-Hardys-Token':token})
-                with contextlib.closing(urllib.request.urlopen(request, timeout=5)) as response:
+                address = urlsplit(url)
+                connection = HTTPConnection(address.hostname, address.port, timeout=5)
+                try:
+                    connection.request('GET', '/api/session')
+                    token = json.loads(connection.getresponse().read())['token']
+                    connection.request('POST', '/api/shutdown', body=b'{}', headers={'X-Hardys-Token':token})
+                    response = connection.getresponse()
+                    response.read()
                     self.assertEqual(response.status, 200)
+                finally:
+                    connection.close()
 
 
 if __name__ == '__main__':

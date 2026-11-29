@@ -24,30 +24,34 @@ def reference_support(model, rgb):
     every chromatic sample as extrapolated, without labeling neutral samples
     as validated. Callers apply this only to the photograph-model input path.
     """
-    values = np.asarray(rgb, dtype=float)
+    values = np.asarray(rgb)
     if values.ndim < 1 or values.shape[-1] != 3:
         raise ValueError('Reference support requires RGB triplets.')
-    if not np.isfinite(values).all() or ((values < 0) | (values > 255)).any():
-        raise ValueError('Reference support RGB values must be finite and within 0..255.')
     values = values.reshape(-1, 3)
     radius = float(getattr(model, 'radius', 26))
     if not np.isfinite(radius) or radius <= 0:
         raise ValueError('Reference support radius must be finite and positive.')
-    chromatic_mask = np.linalg.norm(rgb_to_lab(values)[:, 1:], axis=1) > 16
-    chromatic = values[chromatic_mask]
     counts = {'near': 0, 'transition': 0, 'extrapolated': 0}
-    # Bound the temporary sample-by-reference distance array for image callers.
-    for start in range(0, len(chromatic), 32768):
-        batch = chromatic[start:start + 32768]
-        distance = np.asarray(model.nearest(batch))
+    colored = 0
+    # Keep RGB conversion, Lab conversion and distance work bounded on large
+    # images. Counters are integers so patch order cannot alter percentages.
+    for start in range(0, len(values), 8192):
+        batch = np.asarray(values[start:start + 8192], dtype=float)
+        if not np.isfinite(batch).all() or ((batch < 0) | (batch > 255)).any():
+            raise ValueError('Reference support RGB values must be finite and within 0..255.')
+        chromatic = batch[np.linalg.norm(rgb_to_lab(batch)[:, 1:], axis=1) > 16]
+        colored += len(chromatic)
+        if not len(chromatic):
+            continue
         if hasattr(model, 'anchors') and not model.anchors:
-            distance = np.full(len(batch), np.inf)
+            counts['extrapolated'] += len(chromatic)
+            continue
+        distance = np.asarray(model.nearest(chromatic))
         local = distance < radius
         counts['near'] += int(((distance <= 12) & local).sum())
         counts['transition'] += int(((distance > 12) & local).sum())
         counts['extrapolated'] += int((~local).sum())
     total = len(values)
-    colored = len(chromatic)
     result = {
         'total_samples': total,
         'neutral_samples': total - colored,

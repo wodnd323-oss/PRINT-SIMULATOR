@@ -6,7 +6,8 @@ import sys
 import time
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.request import Request, urlopen
+from http.client import HTTPConnection
+from urllib.parse import urlsplit
 
 app = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(app))
@@ -27,9 +28,17 @@ def launch():
                                      cwd=app, timeout=110, text=True, encoding='utf8')
     return re.search(r'^HARDYS_READY (http://127\.0\.0\.1:\d+)\s*$', output, re.M)[1]
 
-def read(url):
-    with urlopen(url, timeout=10) as response:
+def read(url, data=None, headers=None):
+    address = urlsplit(url)
+    connection = HTTPConnection(address.hostname, address.port, timeout=10)
+    try:
+        connection.request('GET' if data is None else 'POST', address.path or '/',
+                           body=data, headers=headers or {})
+        response = connection.getresponse()
+        assert response.status == 200, (address.path, response.status)
         return response.read()
+    finally:
+        connection.close()
 
 for source in sorted(app.glob('*.py')):
     compile(source.read_bytes(), str(source), 'exec')
@@ -51,7 +60,7 @@ try:
                       'served_ui_assets': sorted(assets.paths)}))
 finally:
     token = json.loads(read(base + '/api/session'))['token']
-    read(Request(base + '/api/shutdown', data=b'{}', headers={'X-Hardys-Token': token, 'Content-Type': 'application/json'}))
+    read(base + '/api/shutdown', data=b'{}', headers={'X-Hardys-Token': token, 'Content-Type': 'application/json'})
     for _ in range(100):
         try:
             read(base + '/health')
