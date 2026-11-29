@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -117,16 +118,19 @@ def record_gradient(work, filename, document, mode):
 
 def collect(app, work):
     sys.path.insert(0, str(app))
+    # server initializes state from its own module directory at import time.
+    # Load that exact module from the temporary project from the start so no
+    # repair/migration ever touches even a corrupt calibration in the bundle.
+    shutil.copyfile(app / 'server.py', work / 'server.py')
+    shutil.copyfile(app / 'default_calibration.json', work / 'default_calibration.json')
+    sys.path.insert(0, str(work))
     import inverse_gradient
     import server
     from inverse_color import inverse_color
     from startup_state import REVISION
-    for folder in ('state', 'renders', 'uploads', 'exports', 'assets'):
-        (work / folder).mkdir()
-    server.BASE = inverse_gradient.BASE = work
-    server.MODEL_PATH = work / 'state/calibration.json'
-    document = load(app / 'default_calibration.json')
-    server.write_json(server.MODEL_PATH, document)
+    assert server.BASE == work and server.MODEL_PATH == work / 'state/calibration.json'
+    inverse_gradient.BASE = work
+    document = server.model_doc()
     server.write_json(work / 'catalog.json', {'cases': []})
 
     photo = image_input(app)
