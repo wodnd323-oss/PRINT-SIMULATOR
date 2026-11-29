@@ -89,16 +89,16 @@ def check_invalidation():
     document = json.loads((app / 'default_calibration.json').read_text('utf8'))
     with tempfile.TemporaryDirectory() as name:
         root = Path(name).resolve()
-        asset = 'assets/replace.bmp'
+        asset = 'assets/replace.png'
         prepare(root, asset, document)
         source = root / asset
-        Image.new('RGB', (20, 20), (154, 93, 45)).save(source)
+        Image.new('RGB', (20, 20), (154, 93, 45)).save(source, compress_level=0)
         with patch.object(server, 'BASE', root), patch.object(server, 'MODEL_PATH', root / 'state/calibration.json'):
             def run(strength):
                 return server.preview({'asset':asset, 'strength':strength})
             original = snapshot(root, run(.25))
             previous = source.stat()
-            Image.new('RGB', (20, 20), (44, 133, 176)).save(source)
+            Image.new('RGB', (20, 20), (44, 133, 176)).save(source, compress_level=0)
             os.utime(source, ns=(previous.st_atime_ns, previous.st_mtime_ns))
             assert source.stat().st_size == previous.st_size and source.stat().st_mtime_ns == previous.st_mtime_ns
             result = run(.25)
