@@ -73,21 +73,37 @@ def _gray_alpha16(filename):
                 break
         framed.seek(0)
         with Image.open(framed) as rgba:
-            raw = np.asarray(ImageOps.exif_transpose(rgba))
-        # The wire order is gray MSB, gray LSB, alpha MSB, alpha LSB.
-        pairs = raw.view('>u2').reshape(raw.shape[0], raw.shape[1], 2)
-        return Image.fromarray(pairs[:, :, 0].astype(np.uint16)), pairs[:, :, 1].astype(np.uint16)
+            ImageOps.exif_transpose(rgba, in_place=True)
+            width, height = rgba.size
+            gray = np.empty((height, width), dtype=np.uint16)
+            alpha = None
+            rows = max(1, 262144 // width)
+            for y in range(0, height, rows):
+                end = min(y + rows, height)
+                strip = np.asarray(rgba.crop((0, y, width, end)))
+                # Wire order is gray MSB, gray LSB, alpha MSB, alpha LSB.
+                pairs = strip.view('>u2').reshape(end - y, width, 2)
+                gray[y:end] = pairs[:, :, 0]
+                opacity = pairs[:, :, 1]
+                if alpha is None and np.any(opacity != 65535):
+                    alpha = np.empty_like(gray)
+                    alpha[:y] = 65535
+                if alpha is not None:
+                    alpha[y:end] = opacity
+        return Image.fromarray(gray), alpha
 
 
 def _composite_white16(rgb, alpha):
-    """Round once to 8-bit display RGB after applying native alpha on white."""
-    result = np.array(rgb)
+    """Composite into the converted RGB image, limiting scratch space to a strip."""
     rows = max(1, 262144 // rgb.width)
-    for start in range(0, rgb.height, rows):
-        tile = result[start:start+rows]
-        opacity = alpha[start:start+rows, :, None].astype(np.uint32)
+    for y in range(0, rgb.height, rows):
+        bounds = (0, y, rgb.width, min(y + rows, rgb.height))
+        tile = np.array(rgb.crop(bounds))
+        opacity = alpha[y:bounds[3], :, None].astype(np.uint32)
         tile[:] = 255 - ((255 - tile) * opacity + 32767) // 65535
-    return Image.fromarray(result)
+        rgb.paste(Image.fromarray(tile), (0, y))
+    return rgb
+
 
 def _rgb_matrix(chrm):
     values=np.asarray(chrm,dtype=float)
@@ -234,14 +250,15 @@ def load_source(filename):
         native_gray16=(im.mode.startswith('I;16') or im.mode=='I') and space=='GRAY' and converted is None
         if native_gray16:
             # LCMS receives original 16-bit samples; quantize only its output.
-            im=Image.fromarray(np.asarray(im,dtype=np.uint16))
+            if im.mode != 'I;16':
+                im=Image.fromarray(np.asarray(im,dtype=np.uint16))
             warnings.append('16비트 회색 원본을 내장 ICC로 직접 변환합니다. 화면·예측 출력은 8비트 RGB이므로 최종 양자화 손실은 남습니다.')
         else:
-            if im.mode.startswith('I;16') or im.mode=='I':
-                if converted is None:warnings.append('회색 16비트 입력에 RGB 프로파일/가정을 적용하는 경로는 8비트 정규화를 사용합니다. 원본 정밀도를 모두 보존하지 않습니다.')
+            if converted is None and (im.mode.startswith('I;16') or im.mode=='I'):
+                warnings.append('회색 16비트 입력에 RGB 프로파일/가정을 적용하는 경로는 8비트 정규화를 사용합니다. 원본 정밀도를 모두 보존하지 않습니다.')
                 im=Image.fromarray(np.rint(np.clip(np.asarray(im,dtype=float),0,65535)/257).astype(np.uint8))
             im=converted if converted is not None else im.convert('L') if space=='GRAY' else im.convert('RGBA').convert('RGB')
-        if (alpha16 is not None and np.any(alpha16 != 65535)) or (alpha is not None and alpha.getextrema()!=(255,255)):
+        if alpha16 is not None or (alpha is not None and alpha.getextrema()!=(255,255)):
             # Explicit display-referred, encoded-sRGB white composite (not linear-light).
             im=ImageCms.profileToProfile(im,source,srgb_profile(),outputMode='RGB',renderingIntent=1,flags=BPC)
             im=_composite_white16(im,alpha16) if alpha16 is not None else Image.composite(im,Image.new('RGB',im.size,'white'),alpha)

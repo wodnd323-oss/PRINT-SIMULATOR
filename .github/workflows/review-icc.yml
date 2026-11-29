@@ -26,7 +26,10 @@ jobs:
           $zip = 'downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
           if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Release hash mismatch' }
           Expand-Archive $zip downloads/base
-          $python = 'downloads/base/HARDYS_PrintSimulator_v11_2/runtime/python/python.exe'
+          Move-Item downloads/base/HARDYS_PrintSimulator_v11_2 reaudit_v11_2_20261123/released_app
+          $python = 'reaudit_v11_2_20261123/released_app/runtime/python/python.exe'
+          & $python reaudit_v11_2_20261123/windows_checks/prepare_fixtures.py
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture preparation failed' }
           $test = 'verification/v11_2_followup/test_proof_review.py'
           $fixtures = 'reaudit_v11_2_20261123/proof_inputs/inputs'
           & $python $test --app previous/source --fixtures $fixtures --out evidence/before --expect-old

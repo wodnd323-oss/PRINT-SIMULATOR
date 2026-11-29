@@ -89,6 +89,50 @@ def test_pdf_default(fixtures, out):
     return cases
 
 
+def test_strips(out):
+    import numpy as np
+    from PIL import Image
+    from proof_rgb_image import _gray_alpha16
+    from proof_pdf import tac_overlay
+
+    width, height = 2048, 257
+    gray = np.arange(width, dtype=np.uint16)
+    opaque = np.full(width, 65535, dtype=np.uint16)
+    mixed = opaque.copy()
+    mixed[-2:] = (1, 512)
+    def scan(opacity):
+        return b"\0" + np.stack([gray, opacity], axis=-1).astype(">u2").tobytes()
+    opaque_row = scan(opaque)
+    for name, last_row in (("opaque", opaque_row), ("late_alpha", scan(mixed))):
+        file = out / ("strips_" + name + ".png")
+        file.write_bytes(b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 16, 4, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(opaque_row * (height - 1) + last_row)) + chunk(b"IEND", b""))
+        image, alpha = _gray_alpha16(file)
+        assert np.all(np.asarray(image) == gray)
+        if name == "opaque":
+            assert alpha is None
+        else:
+            assert np.all(alpha[:-1] == 65535) and np.array_equal(alpha[-1], mixed)
+
+    # Just below/at/above each 8-bit ink boundary, across several strips.
+    rng = np.random.default_rng(42)
+    inks = rng.integers(256, size=(height,width,4), dtype=np.uint8)
+    inks[0,:4] = [[255,255,255,0], [255,255,255,1], [255,255,255,76], [255,255,255,77]]
+    rgb = rng.integers(256, size=(height,width,3), dtype=np.uint8)
+    sums = inks.astype(np.float64).sum(axis=2)*100/255
+    expected = rgb.copy()
+    expected[sums > 300] = [255,0,255]
+    relative = Image.fromarray(rgb)
+    stats = tac_overlay(Image.frombytes("CMYK", (width,height), inks.tobytes()), relative)
+    assert np.array_equal(np.asarray(relative), expected)
+    assert stats["max_TAC_percent"] == round(float(sums.max()), 2)
+    for bound in (300, 330):
+        assert stats[f"pixels_over_{bound}_percent"] == round(float((sums>bound).mean()*100),3)
+    return {"pixels": width*height, "transparent_and_opaque_strips": True,
+            "tac_pixels_and_statistics_match_original": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=pathlib.Path, required=True)
@@ -101,6 +145,8 @@ def main():
     gray = test_gray_alpha(args.fixtures, args.out)
     pdf = test_pdf_default(args.fixtures, args.out)
     checks = {"gray_alpha16": gray, "default_device_icc": pdf}
+    if not args.expect_old:
+        checks["memory_bounded_strips"] = test_strips(args.out)
     (args.out / "proof_review.json").write_text(json.dumps(checks, ensure_ascii=False, indent=2), encoding="utf8")
     print(json.dumps(checks, ensure_ascii=False))
     assert all(case["discovered"] == 1 and not case["warnings"] for case in pdf.values())
