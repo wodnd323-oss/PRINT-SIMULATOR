@@ -1,4 +1,4 @@
-name: Inspect case7 calibration evidence
+name: Exercise case7 independent comparison on the pinned reference
 on:
   push:
     branches: [review/intent-20261130]
@@ -6,27 +6,24 @@ permissions:
   contents: read
 jobs:
   reference:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Read calibration fields and paired-coordinate evidence from pinned public release
+      - name: Rerender the shipped PDF and sample the original photographed correspondences
         env:
           GH_TOKEN: ${{github.token}}
+          PYTHONDONTWRITEBYTECODE: '1'
+          PYTHONIOENCODING: utf-8
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           gh release download v11.2 --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip
-          python - <<'PY'
-          import pathlib, zipfile, re, json, hashlib
-          path=next(pathlib.Path().glob('*.zip'))
-          assert hashlib.sha256(path.read_bytes()).hexdigest()=='b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b'
-          with zipfile.ZipFile(path) as z:
-              for name in z.namelist():
-                  if re.search(r'calibration|anchor|homograph|align|rebuild|paired|model_results|geometry',name,re.I) and not '/runtime/' in name:
-                      print(name)
-                  if name.endswith('/default_calibration.json'):
-                      d=json.loads(z.read(name))
-                      print('DOC INFO',json.dumps({k:v for k,v in d.items() if k!='anchors'},ensure_ascii=False)[:7000],json.dumps(d['anchors'][0],ensure_ascii=False))
-                  if name.endswith('calibration_method_audit_ko.txt') or (re.search(r'calibration|anchor|homograph|align|rebuild|paired',name,re.I) and name.endswith('.py')):
-                      print('SAMPLE SOURCE', name, z.read(name).decode('utf8')[:14000])
-          PY
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $zip = 'HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Baseline hash mismatch' }
+          Expand-Archive $zip bundle
+          $app = 'bundle/HARDYS_PrintSimulator_v11_2'
+          & "$app/runtime/python/python.exe" verification/v11_2_followup/test_case7_review.py --app $app --out results/case7.json
+          if ($LASTEXITCODE -ne 0) { throw 'Independent comparison failed' }
