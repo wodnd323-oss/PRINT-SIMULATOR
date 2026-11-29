@@ -4,11 +4,11 @@ const app=path.resolve(process.argv[2]),out=path.resolve(process.argv[3]);fs.mkd
 const python=path.join(app,'runtime/python/python.exe'),fixture=path.join(out,'target.png');
 cp.execFileSync(python,['-c', "from PIL import Image; import sys; im=Image.new('RGB',(200,100),(10,20,30));im.paste((210,220,230),(100,0,200,100));im.save(sys.argv[1])",fixture]);
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
-const server=cp.spawn(python,[path.join(app,'server.py'),'--no-open','--port','0'],{cwd:app,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
+const server=cp.spawn(python,[path.join(app,'background_server.py'),'--no-open','--port','0'],{cwd:app,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
 let logs='';server.stdout.on('data',b=>logs+=b);server.stderr.on('data',b=>logs+=b);
 let browser,report={passed:[],all_pass:false};
 async function main(){
- let url;for(let n=0;n<120;n++){const m=logs.match(/LOCAL_URL (http:\/\/[^\s]+)/);if(m){url=m[1];break;}if(server.exitCode!==null)throw Error(logs);await delay(250);}
+ let url;for(let n=0;n<120;n++){const logFile=path.join(app,'state/server.log');if(fs.existsSync(logFile))logs=fs.readFileSync(logFile,'utf8');const m=logs.match(/LOCAL_URL (http:\/\/[^\s]+)/);if(m){url=m[1];break;}if(server.exitCode!==null)throw Error(logs);await delay(250);}
  assert(url,'Server startup');
  browser=await chromium.launch({headless:true});const page=await browser.newPage({viewport:{width:1500,height:1000}});
  await page.goto(url);await page.waitForFunction(()=>state.preview&&!state.busy);
