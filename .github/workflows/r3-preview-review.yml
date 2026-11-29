@@ -1,0 +1,39 @@
+name: Standalone preview equivalence and timing
+on:
+  push:
+    branches: [review/r3-preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure bundled R2 and source overlay with real case7 pixels
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONDONTWRITEBYTECODE: 1
+          PYTHONIOENCODING: utf-8
+        run: |
+          gh run download 46301626536 -R wodnd323-oss/PRINT-SIMULATOR -n hardys-r2-46301626536-1 -D original
+          if ($LASTEXITCODE -ne 0) { throw 'Missing R2 benchmark baseline' }
+          $zip = Get-ChildItem original -Recurse -Filter '*_Full_Install.zip' | Select-Object -ExpandProperty FullName
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1bbf15f47354c48e45f15df490b2335c525e5c6970b6036468c7f0d3d570056b') { throw 'R2 full ZIP identity' }
+          Expand-Archive $zip bundle
+          $app = (Get-ChildItem bundle -Directory).FullName
+          $python = Join-Path $app 'runtime/python/python.exe'
+          & $python verification/v11_2_followup/test_r3_preview.py --app $app --out evidence/r2-preview.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 preview baseline failed' }
+          Copy-Item source/server.py (Join-Path $app 'server.py') -Force
+          & $python verification/v11_2_followup/test_r3_preview.py --app $app --out evidence/r3-preview.json --compare evidence/r2-preview.json
+          if ($LASTEXITCODE -ne 0) { throw 'R3 preview equivalence failed' }
+      - name: Save measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-timings-${{ github.run_id }}
+          path: evidence/

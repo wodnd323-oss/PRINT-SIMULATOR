@@ -265,7 +265,45 @@ def publish_png(image, path):
         pathlib.Path(name).unlink(missing_ok=True)
 
 
+# Only the most recent source/calibration pair is held in memory. Its full-size
+# images stay on disk, and each strength keeps its own ordinary export files.
+_last_preview_support = None
+
+
+def file_digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def reuse_range_png(source, destination, expected_digest):
+    """Publish a byte-identical copy, or recalculate if an earlier export changed."""
+    if source == destination:
+        try:
+            return file_digest(source) == expected_digest
+        except FileNotFoundError:
+            return False
+    try:
+        previous = source.open('rb')
+    except FileNotFoundError:
+        return False
+    with previous:
+        handle, name = tempfile.mkstemp(prefix='pending_', suffix='.png', dir=destination.parent)
+        try:
+            hasher = hashlib.sha256()
+            with os.fdopen(handle, 'wb') as output:
+                while block := previous.read(256 * 1024):
+                    hasher.update(block)
+                    output.write(block)
+            if hasher.hexdigest() != expected_digest:
+                return False
+            os.replace(name, destination)
+            return True
+        finally:
+            pathlib.Path(name).unlink(missing_ok=True)
+
+
 def preview(payload):
+    global _last_preview_support
     asset=str(payload['asset'])
     # Never apply the new empirical model to legacy proofs or already predicted exports.
     records=load_json(BASE/'catalog.json')['cases']+render_records()
@@ -273,29 +311,54 @@ def preview(payload):
     if asset not in allowed:raise ValueError('원본 프로파일 입력이 없는 이전 미리보기입니다. 원본 PDF/이미지를 다시 열어 주세요.')
     p=safe_asset(asset);strength=float(payload.get('strength',1))
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('반영 강도는 0~1 사이의 유한한 숫자여야 합니다.')
-    doc=model_doc();key=hashlib.sha256((PIPELINE+'|'+REVISION+'|'+json.dumps(doc,sort_keys=True)+asset+str(p.stat().st_mtime_ns)+str(strength)).encode()).hexdigest()[:20]
+    doc = model_doc()
+    identity = json.dumps([PIPELINE, REVISION, asset, file_digest(p), doc], sort_keys=True).encode()
+    common = hashlib.sha256(identity).hexdigest()
+    key = hashlib.sha256(f'{common}|{strength}'.encode()).hexdigest()[:20]
     out=BASE/'exports'/key;out.mkdir(exist_ok=True)
     matched=out/'matched.png';overlay=out/'reference_range.png'
     report_path = out/'comparison_info.json'
+    integrity = out/'preview_checksums.json'
     def response(statistics):
         return {'matched':matched.relative_to(BASE).as_posix(),'range':overlay.relative_to(BASE).as_posix(),
                 'statistics':statistics,'export_name':f'HARDYS_global_estimate_{round(strength*100)}.png'}
-    if matched.is_file() and overlay.is_file() and report_path.is_file():
+    if integrity.is_file():
         try:
-            saved = load_json(report_path)
-            if saved['input_asset'] == asset and saved['strength'] == strength and 'reference_support' in saved:
-                return response(saved)
+            hashes = load_json(integrity)
+            if (hashes['identity'] == common and hashes['strength'] == strength
+                    and all(file_digest(path) == hashes[path.name] for path in (report_path, matched, overlay))):
+                saved = load_json(report_path)
+                if saved['input_asset'] == asset and saved['strength'] == strength and 'reference_support' in saved:
+                    return response(saved)
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    integrity.unlink(missing_ok=True)
     report_path.unlink(missing_ok=True)
-    im,_=read_srgb(p);model=PhotoModel(doc)
-    publish_png(model.apply(im,strength), matched)
-    publish_png(model.support_overlay(im), overlay)
-    from reference_support import reference_support
-    im.thumbnail((650,650));support=reference_support(model,im)
-    report={'near_reference_percent':support['near_percent'],'transition_percent':support['transition_percent'],'unsupported_percent':support['extrapolated_percent'],'reference_support':support,'meaning':support['meaning']}
+    cached = _last_preview_support
+    if cached is not None and (cached['identity'] != common or cached['root'] != BASE):
+        cached = None
+    model = cached['model'] if cached is not None else PhotoModel(doc)
+    image, _ = read_srgb(p)
+    with image:
+        with model.apply(image, strength) as adjusted:
+            publish_png(adjusted, matched)
+        if cached is not None and reuse_range_png(cached['path'], overlay, cached['digest']):
+            digest = cached['digest']
+            support = cached['support']
+        else:
+            from reference_support import reference_support
+            with model.support_overlay(image) as coverage:
+                publish_png(coverage, overlay)
+            digest = file_digest(overlay)
+            image.thumbnail((650, 650))
+            support = reference_support(model, image)
+    report={'near_reference_percent':support['near_percent'],'transition_percent':support['transition_percent'],'unsupported_percent':support['extrapolated_percent'],'reference_support':dict(support),'meaning':support['meaning']}
     report.update({'model_name':doc.get('name'),'strength':strength,'input_asset':asset,'anchors':len(model.anchors),'photo_match_only':True,'global_extrapolation':True,'fit':model.fit_information()})
-    write_json(report_path,report)
+    write_json(report_path, report)
+    write_json(integrity, {'identity':common, 'strength':strength, matched.name:file_digest(matched),
+                           overlay.name:digest, report_path.name:file_digest(report_path)})
+    _last_preview_support = {'root':BASE, 'identity':common, 'model':model, 'path':overlay,
+                             'digest':digest, 'support':support}
     return response(report)
 
 def color_sample(payload):
