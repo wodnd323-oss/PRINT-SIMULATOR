@@ -89,3 +89,4 @@ jobs:
             verification/v11_2_followup/ui_state_results.json
             reaudit_v11_2_20261123/inverse_geometry/*.json
             reaudit_v11_2_20261123/inverse_geometry/*.png
+            reaudit_v11_2_20261123/inverse_geometry/runtime/exports/
