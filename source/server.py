@@ -5,7 +5,7 @@ from PIL import Image,ImageCms
 from pypdf import PdfReader
 from color_model import PhotoModel,read_srgb,save_srgb,SRGB
 BASE=pathlib.Path(__file__).resolve().parent
-from startup_state import BUILD,REVISION,ROOT_ID,publish,publish_active
+from startup_state import BUILD,REVISION,ROOT_ID,atomic_json,publish,publish_active
 STARTUP_ID=None
 for name in ['state','state/history','uploads','renders','exports','assets/user_photos']:(BASE/name).mkdir(parents=True,exist_ok=True)
 MODEL_PATH=BASE/'state/calibration.json'
@@ -17,7 +17,7 @@ MAX_UPLOAD=220*1024*1024
 
 def load_json(path):return json.loads(path.read_text('utf8'))
 def write_json(path,obj):
-    temp=path.with_suffix('.tmp');temp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf8');temp.replace(path)
+    atomic_json(path, obj)
 def validate_model(doc):
     if not isinstance(doc,dict) or doc.get('pipeline')!=PIPELINE or doc.get('schema_version')!=11:
         raise ValueError('이전 보정은 입력 처리 방식이 다릅니다. v11 기준을 사용하거나 새 원본에서 다시 표본을 선택해 주세요.')
@@ -25,6 +25,8 @@ def validate_model(doc):
     if not isinstance(anchors,list) or len(anchors)>128:raise ValueError('기준점은 최대 128개입니다.')
     for a in anchors:
         if not isinstance(a,dict):raise ValueError('기준점 형식을 확인해 주세요.')
+        if 'enabled' in a and not isinstance(a['enabled'], bool):
+            raise ValueError('기준점 사용 여부는 true 또는 false여야 합니다.')
         for key in ('source_rgb','target_rgb'):
             color=a.get(key)
             if not isinstance(color,list) or len(color)!=3 or any(type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=255 for v in color):raise ValueError('기준점 RGB는 유한한 0~255 숫자 3개여야 합니다.')
@@ -49,37 +51,75 @@ def initialize_model():
 def model_doc():
     with LOCK:return validate_model(load_json(MODEL_PATH))
 
-def render_records():
+def render_records(current_revision=True):
     records=[]
     for p in (BASE/'renders').glob('*/record.json'):
         try:
             record=load_json(p)
-            if isinstance(record,dict) and record.get('pipeline')==PIPELINE and record.get('render_revision')==REVISION and isinstance(record.get('pages'),list) and record['pages'] and all(isinstance(page,dict) and 'source' in page for page in record['pages']):records.append(record)
+            if isinstance(record,dict) and record.get('pipeline')==PIPELINE and (not current_revision or record.get('render_revision')==REVISION) and isinstance(record.get('pages'),list) and record['pages'] and all(isinstance(page,dict) and 'source' in page for page in record['pages']):records.append(record)
         except (OSError,ValueError,TypeError,KeyError):continue
     return records
 
 initialize_model()
+def public_file(name, allowed):
+    if not isinstance(name, str) or not name:
+        raise ValueError('파일 경로를 확인해 주세요.')
+    path = (BASE / name).resolve()
+    relative = path.relative_to(BASE)
+    if not relative.parts or relative.parts[0] not in allowed or not path.is_file():
+        raise ValueError('파일을 찾을 수 없습니다.')
+    return path
+
+
 def safe_asset(name):
-    p=(BASE/name).resolve()
-    if not p.is_relative_to(BASE) or p.parts[len(BASE.parts)] not in ['assets','renders','exports'] or not p.is_file():raise ValueError('이미지 경로가 올바르지 않습니다.')
-    return p
-def sample_asset(asset,xy):
+    return public_file(name, {'assets', 'renders', 'exports'})
+
+
+def sample_rgb(image, xy):
     import numpy as np
-    im,_=read_srgb(safe_asset(asset))
-    if not isinstance(xy,list) or len(xy)!=2 or any(type(v) is not int for v in xy):
+    if not isinstance(xy, list) or len(xy) != 2 or any(type(v) is not int for v in xy):
         raise ValueError('기준점 좌표를 확인해 주세요.')
-    x,y=xy
-    if not(0<=x<im.width and 0<=y<im.height):raise ValueError('이미지 안쪽을 선택해 주세요.')
-    pixels=np.asarray(im.crop((max(0,x-3),max(0,y-3),min(im.width,x+4),min(im.height,y+4)))).reshape(-1,3)
-    return {'rgb':np.rint(np.median(pixels,axis=0)).astype(int).tolist(),'xy':[x,y],'asset':asset}
+    x, y = xy
+    if not (0 <= x < image.width and 0 <= y < image.height):
+        raise ValueError('이미지 안쪽을 선택해 주세요.')
+    region = (max(0, x-3), max(0, y-3), min(image.width, x+4), min(image.height, y+4))
+    pixels = np.asarray(image.crop(region)).reshape(-1, 3)
+    return np.rint(np.median(pixels, axis=0)).astype(int).tolist()
+
+
+def sample_asset(asset, xy):
+    image, _ = read_srgb(safe_asset(asset))
+    with image:
+        return {'rgb': sample_rgb(image, xy), 'xy': xy, 'asset': asset}
+
 
 def validate_sample_provenance(doc):
-    for anchor in doc['anchors']:
-        if anchor.get('sample_method')!='median7x7_srgb_v1':continue
-        for side,asset_key in [('source','reference_asset'),('target','photo_asset')]:
-            actual=sample_asset(anchor.get(asset_key,''),anchor.get(side+'_xy'))
-            if actual['rgb']!=anchor[side+'_rgb']:
-                raise ValueError('기준점의 색·좌표·원본 파일이 일치하지 않습니다. 해당 위치를 다시 선택해 주세요.')
+    samples = [a for a in doc['anchors'] if a.get('sample_method') == 'median7x7_srgb_v1']
+    if not samples:
+        return
+    catalog = load_json(BASE / 'catalog.json')
+    # Historical source records remain valid references for saved calibrations.
+    records = catalog['cases'] + render_records(current_revision=False)
+    sources = {page['source'] for record in records for page in record['pages'] if 'source' in page}
+    positions = {}
+    for anchor in samples:
+        source = anchor.get('reference_asset')
+        photo = anchor.get('photo_asset')
+        if not isinstance(source, str) or source not in sources:
+            raise ValueError('기준점의 원본 파일을 확인해 주세요.')
+        photo_path = safe_asset(photo)
+        if photo != catalog['photo'] and photo_path.parent != BASE / 'assets' / 'user_photos':
+            raise ValueError('기준점의 실물 기준 사진을 확인해 주세요.')
+        for asset, side in ((source, 'source'), (photo, 'target')):
+            positions.setdefault(asset, []).append((anchor.get(side+'_xy'), anchor[side+'_rgb']))
+    # Decode each full image once, without keeping all referenced images in memory.
+    for asset, values in positions.items():
+        image, _ = read_srgb(safe_asset(asset))
+        with image:
+            for xy, rgb in values:
+                if sample_rgb(image, xy) != rgb:
+                    raise ValueError('기준점의 색·좌표·원본 파일이 일치하지 않습니다. 해당 위치를 다시 선택해 주세요.')
+
 
 def source_spaces(reader):
     counts={'DeviceRGB':0,'DeviceCMYK':0,'Separation':0,'ICCBased':0};seen=set()
@@ -109,8 +149,11 @@ def job_run(job_id,callback):
         result=callback()
         with LOCK:JOBS[job_id]={'status':'done','result':result}
     except Exception as error:
-        (BASE/'state/last_error.txt').write_text(traceback.format_exc(),encoding='utf8')
         with LOCK:JOBS[job_id]={'status':'error','error':str(error)}
+        try:
+            (BASE/'state/last_error.txt').write_text(traceback.format_exc(),encoding='utf8')
+        except OSError:
+            pass
 def job(callback):
     identifier=secrets.token_hex(8)
     with LOCK:JOBS[identifier]={'status':'queued'}
@@ -167,7 +210,7 @@ def preview(payload):
 def color_sample(payload):
     import math,numpy as np
     from prediction import Predictor,gamut_flags
-    from reference_support import reference_support
+    from reference_support import single_reference_fields
     mode=payload.get('model_mode','photo');strength=float(payload.get('strength',1))
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('Invalid strength')
     if mode=='icc':strength=0.
@@ -180,8 +223,8 @@ def color_sample(payload):
     points=np.rint(np.array([point])*255/100) if kind=='cmyk' else np.rint([point])
     matched,basic,ink=predictor.forward(points,kind.upper())
     rgb=basic[0].tolist() if kind=='cmyk' else points[0].astype(int).tolist()
-    near=float(predictor.model.nearest(basic)[0])
-    return {'input_rgb':rgb,'baseline_rgb':basic[0].tolist(),'matched_rgb':matched[0].tolist(),'cmyk':np.round(ink[0]*100/255,2).tolist(),'near_reference':near<=12,'distance_from_reference':round(near,2),'outside_cmyk_gamut':bool(gamut_flags([rgb])[0]) if kind=='rgb' else None,'strength':strength,'model_mode':mode,'input_cmyk_profile':predictor.input_profile,'global_extrapolation':mode=='photo','reference_support':reference_support(predictor.model,basic) if mode=='photo' else None,'calibration_sha256':calibration_sha256}
+    support = single_reference_fields(predictor.model, basic, mode)
+    return {'input_rgb':rgb,'baseline_rgb':basic[0].tolist(),'matched_rgb':matched[0].tolist(),'cmyk':np.round(ink[0]*100/255,2).tolist(),'outside_cmyk_gamut':bool(gamut_flags([rgb])[0]) if kind=='rgb' else None,'strength':strength,'model_mode':mode,'input_cmyk_profile':predictor.input_profile,'global_extrapolation':mode=='photo',**support,'calibration_sha256':calibration_sha256}
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version='HARDYSLocal/2.0'
@@ -226,8 +269,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if route in ['/','/index.html']:
                 data=(BASE/'web/index.html').read_text('utf8').replace('__TOKEN__',TOKEN).replace('__ROOT_ID__',ROOT_ID)
                 return self.send_bytes(data.encode(),'text/html; charset=utf-8')
-            relative=urllib.parse.unquote(route).lstrip('/');p=(BASE/relative).resolve()
-            if not p.is_relative_to(BASE) or not relative.startswith(('web/','assets/','renders/','exports/')) or not p.is_file():return self.send_json({'error':'파일을 찾을 수 없습니다.'},404)
+            relative = urllib.parse.unquote(route).lstrip('/')
+            try:
+                p = public_file(relative, {'web', 'assets', 'renders', 'exports'})
+            except (OSError, ValueError):
+                return self.send_json({'error':'파일을 찾을 수 없습니다.'},404)
             return self.send_bytes(p.read_bytes(),mimetypes.guess_type(str(p))[0] or 'application/octet-stream')
         except (BrokenPipeError,ConnectionResetError):pass
         except Exception as e:self.send_json({'error':str(e)},400)
@@ -267,7 +313,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(job(lambda:inverse_gradient(filename,payload,document)))
             if route=='/api/preview':return self.send_json(job(lambda:preview(payload)))
             if route=='/api/pick':
-                return self.send_json(sample_asset(payload['asset'],[int(payload['x']),int(payload['y'])]))
+                return self.send_json(sample_asset(payload['asset'],[payload['x'],payload['y']]))
             if route in ['/api/calibration','/api/reset']:
                 doc=load_json(BASE/'default_calibration.json') if route.endswith('reset') else payload
                 doc=copy.deepcopy(validate_model(doc));validate_sample_provenance(doc);PhotoModel(doc)
