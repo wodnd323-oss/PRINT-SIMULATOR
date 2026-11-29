@@ -1,0 +1,46 @@
+name: R3 inverse equivalence and timing
+on:
+  push:
+    branches: [review/r3-inverse]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and extract the 11.2 base with R2 overlay
+        shell: pwsh
+        run: |
+          gh release download v11.2 --repo wodnd323-oss/PRINT-SIMULATOR --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir incoming
+          if ($LASTEXITCODE -ne 0) { throw 'Base download' }
+          gh run download 46301626536 --repo wodnd323-oss/PRINT-SIMULATOR -n hardys-r2-update-46301626536-1 -D incoming/r2
+          if ($LASTEXITCODE -ne 0) { throw 'R2 download' }
+          $base = 'incoming/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          $patch = (Get-ChildItem incoming/r2 -Recurse -Filter '*_Update.zip').FullName
+          if ((Get-FileHash $base).Hash -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Base SHA256' }
+          if ((Get-FileHash $patch).Hash -ne '0ea0ff464d52a33af7b363e272283f7cbe6439408bc00f6fd9b19cc5fa386e7b') { throw 'R2 SHA256' }
+          Expand-Archive $base incoming/base
+          Expand-Archive $patch incoming/patch
+          Copy-Item incoming/patch/UPDATE_FILES/* incoming/base/HARDYS_PrintSimulator_v11_2 -Recurse -Force
+      - name: Compare all inverse fields and actual saved pixels
+        shell: pwsh
+        run: |
+          $app = 'incoming/base/HARDYS_PrintSimulator_v11_2'
+          $test = 'verification/v11_2_followup/test_r3_inverse.py'
+          & "$app/runtime/python/python.exe" $test --app $app --out evidence/r2-inverse.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 benchmark' }
+          Copy-Item source/inverse_color.py,source/inverse_gradient.py $app -Force
+          & "$app/runtime/python/python.exe" $test --app $app --out evidence/r3-inverse.json --compare evidence/r2-inverse.json
+          if ($LASTEXITCODE -ne 0) { throw 'R3 equivalence' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r3-inverse-receipts
+          path: evidence/
