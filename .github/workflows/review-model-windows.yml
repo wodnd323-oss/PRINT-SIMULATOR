@@ -1,0 +1,43 @@
+name: Model and memory review
+on:
+  push:
+    branches: [review/model-20261130]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check inverse behavior and page memory on bundled Windows runtime
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONIOENCODING: utf-8
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          gh release download v11.2 --repo wodnd323-oss/PRINT-SIMULATOR --pattern $zip
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Wrong baseline' }
+          Expand-Archive $zip unzipped
+          $app = 'unzipped/HARDYS_PrintSimulator_v11_2'
+          $python = Join-Path $app 'runtime/python/python.exe'
+          & $python verification/v11_2_followup/test_model_review.py $app --before
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline regressions not reproduced' }
+          & $python verification/v11_2_followup/benchmark_model_review.py $app model_performance/before.json
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline benchmark failed' }
+          Copy-Item source/color_model.py,source/inverse_color.py,source/reference_support.py $app -Force
+          & $python verification/v11_2_followup/test_model_review.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate regressions failed' }
+          & $python verification/v11_2_followup/benchmark_model_review.py $app model_performance/after.json --compare model_performance/before.json
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate benchmark or equivalence failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-model-review
+          path: model_performance/

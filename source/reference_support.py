@@ -64,3 +64,14 @@ def reference_support(model, rgb):
         result[name + '_samples'] = count
         result[name + '_percent'] = round(count * 100 / colored, 2) if colored else None
     return result
+
+
+def single_reference_fields(model, baseline, mode):
+    """Photo support for one baseline sRGB triplet; ICC has no photo fit."""
+    if mode == 'icc':
+        return {'reference_support': None, 'near_reference': None,
+                'distance_from_reference': None}
+    support = reference_support(model, baseline)
+    distance = float(np.asarray(model.nearest(baseline)).item()) if model.anchors else None
+    return {'reference_support': support, 'near_reference': bool(support['near_samples']),
+            'distance_from_reference': round(distance, 2) if distance is not None else None}
