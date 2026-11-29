@@ -138,9 +138,17 @@ class PhotoModel:
         return result
 
     def support(self,im):
-        thumb=im.copy();thumb.thumbnail((650,650));a=np.asarray(thumb)
-        lab=rgb_to_lab(a);nearest=self.nearest(a);colors=np.linalg.norm(lab[...,1:],axis=-1)>16;n=max(int(colors.sum()),1)
-        return {'near_reference_percent':round(float(((nearest<=12)&colors).sum())*100/n,1),'transition_percent':round(float(((nearest>12)&(nearest<self.radius)&colors).sum())*100/n,1),'unsupported_percent':round(float(((nearest>=self.radius)&colors).sum())*100/n,1),'meaning':'Share of chromatic pixels near reference colors; not prediction accuracy.'}
+        from reference_support import reference_support
+        thumb = im.copy()
+        thumb.thumbnail((650, 650))
+        counts = reference_support(self, thumb)
+        denominator = max(counts['chromatic_samples'], 1)
+        return {
+            'near_reference_percent': round(counts['near_samples'] * 100 / denominator, 1),
+            'transition_percent': round(counts['transition_samples'] * 100 / denominator, 1),
+            'unsupported_percent': round(counts['extrapolated_samples'] * 100 / denominator, 1),
+            'meaning': 'Share of chromatic pixels near reference colors; not prediction accuracy.',
+        }
 
     def support_overlay(self,im):
         axis=np.linspace(0,255,33);b,g,r=np.meshgrid(axis,axis,axis,indexing='ij');grid=np.stack((r,g,b),axis=-1).reshape(-1,3)

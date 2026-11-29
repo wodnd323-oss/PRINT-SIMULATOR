@@ -66,6 +66,10 @@ local = copy.deepcopy(doc)
 local['radius'] = 1
 local['anchors'] = [{'source_rgb': [150, 90, 40], 'target_rgb': [145, 85, 35]}]
 request = {'rgb': [158, 90, 40], 'strength': 0, 'tac': 400}
+from PIL import Image
+classified = PhotoModel(local).support(Image.new('RGB', (1,1), tuple(request['rgb'])))
+assert classified['unsupported_percent'] == 100
+assert classified['near_reference_percent'] == (100 if args.before else 0)
 results = {}
 for mode in ('photo', 'icc'):
     result = inverse.inverse_color(dict(request, model_mode=mode), local)
