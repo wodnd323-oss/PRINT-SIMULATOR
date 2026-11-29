@@ -208,16 +208,37 @@ def import_pdf(data, name):
 def render_pdf_upload(pdf, digest, name):
     directory = BASE / 'renders' / digest[:20]
     directory.mkdir(exist_ok=True)
-    reader=PdfReader(pdf)
-    if reader.is_encrypted and not reader.decrypt(''):raise ValueError('암호가 있는 PDF는 먼저 암호를 해제해 주세요.')
-    if len(reader.pages)>50:raise ValueError('한 번에 50페이지 이하의 PDF를 선택해 주세요.')
-    if not(directory/'preview_info.json').exists() or load_json(directory/'preview_info.json').get('pipeline')!=PIPELINE or load_json(directory/'preview_info.json').get('render_revision')!=REVISION:
+    with pdf.open('rb') as source:
+        reader = PdfReader(source)
+        if reader.is_encrypted and not reader.decrypt(''):
+            raise ValueError('암호가 있는 PDF는 먼저 암호를 해제해 주세요.')
+        count = len(reader.pages)
+        if not 1 <= count <= 50:
+            raise ValueError('한 번에 1~50페이지의 PDF를 선택해 주세요.')
+        spaces = source_spaces(reader)
+    prefix = directory.relative_to(BASE).as_posix()
+    modes = ('relative', 'paper', 'TAC300', 'source')
+    pages = [{mode:f'{prefix}/page_{n:02d}_{mode}.png' for mode in modes} for n in range(1, count+1)]
+    manifest = directory / 'preview_info.json'
+    required = ('profile', 'source_profile_assumed', 'source_profile_description', 'source_profile_note', 'input_unchanged')
+    def complete(info):
+        return (isinstance(info, dict) and info.get('pipeline') == PIPELINE and info.get('render_revision') == REVISION
+                and info.get('pages') == count and all(k in info for k in required)
+                and all((BASE / path).is_file() and (BASE / path).stat().st_size for page in pages for path in page.values()))
+    try:
+        info = load_json(manifest)
+    except (OSError, ValueError):
+        info = None
+    if not complete(info):
         from proof_pdf import render
-        render(pdf,directory,dpi=120)
-    info=load_json(directory/'preview_info.json')
-    prefix=directory.relative_to(BASE).as_posix()
-    pages=[{mode:f'{prefix}/page_{n:02d}_{mode}.png' for mode in ['relative','paper','TAC300','source']} for n in range(1,info['pages']+1)]
-    record={'id':'pdf_'+digest[:16],'name':name,'source':name,'source_sha256':digest,'kind':'pdf','page_count':info['pages'],'pages':pages,'profile':info['profile'],'embedded_profile':not info['source_profile_assumed'],'source_profile_description':info['source_profile_description'],'pipeline':PIPELINE,'render_revision':REVISION,'source_profile_note':info['source_profile_note'],'warnings':info.get('warnings',[]),'color_spaces':source_spaces(reader),'input_unchanged':info['input_unchanged']}
+        render(pdf, directory, dpi=120)
+        info = load_json(manifest)
+        if not complete(info):
+            raise ValueError('PDF 미리보기 파일을 모두 생성하지 못했습니다. 다시 열어 주세요.')
+    record={'id':'pdf_'+digest[:16],'name':name,'source':name,'source_sha256':digest,'kind':'pdf','page_count':info['pages'],'pages':pages,'profile':info['profile'],'embedded_profile':not info['source_profile_assumed'],'source_profile_description':info['source_profile_description'],'pipeline':PIPELINE,'render_revision':REVISION,'source_profile_note':info['source_profile_note'],'warnings':info.get('warnings',[]),'color_spaces':spaces,'input_unchanged':info['input_unchanged']}
+    for field in ('source_discovered_object_icc_profiles', 'source_object_icc_profiles', 'source_object_icc_usage_scope', 'source_object_icc_usage_complete'):
+        if field in info:
+            record[field] = info[field]
     write_json(directory/'record.json',record)
     return record
 

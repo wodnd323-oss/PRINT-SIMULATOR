@@ -126,6 +126,16 @@ jobs:
           git archive --format=zip --output=candidate/HARDYS_Source_Work_20261130_R2.zip HEAD source packaging verification reaudit_v11_2_20261123 .github
           if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
           Copy-Item source/web/followup_20261130_r2.html candidate/HARDYS_Followup_20261130_R2_KO.html
+      - name: Publish a small download for existing V11.2 installations
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardys-r2-update-${{ github.run_id }}-${{ github.run_attempt }}
+          compression-level: 0
+          retention-days: 90
+          path: |
+            candidate/*_Update.zip
+            candidate/*_KO.html
+            candidate/SHA256SUMS
       - name: Preserve verified archives and evidence
         uses: actions/upload-artifact@v4
         with:

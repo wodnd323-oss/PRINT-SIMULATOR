@@ -85,6 +85,36 @@ class BackendReview(unittest.TestCase):
                 server.finish_job(key, {'status':'done','result':key})
             self.assertEqual(set(server.JOBS), {'slow', 'b', 'c'})
 
+    def test_pdf_reimport_repairs_partial_files_and_damaged_manifest(self):
+        from pypdf import PdfWriter
+        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp)):
+            root = Path(temp)
+            for sub in ('uploads', 'renders'):
+                (root / sub).mkdir()
+            buffer = io.BytesIO()
+            writer = PdfWriter()
+            writer.add_blank_page(width=120, height=120)
+            writer.write(buffer)
+            data = buffer.getvalue()
+            def render(pdf, directory, dpi):
+                info = {'profile':'FOGRA39', 'source_profile_assumed':True, 'source_profile_description':'sRGB',
+                        'source_profile_note':'', 'input_unchanged':True, 'pipeline':server.PIPELINE,
+                        'render_revision':server.REVISION, 'pages':1}
+                for mode in ('relative','paper','TAC300','source'):
+                    Image.new('RGB', (2, 2)).save(directory / ('page_01_' + mode + '.png'))
+                (directory / 'preview_info.json').write_text(json.dumps(info))
+            with patch('proof_pdf.render', side_effect=render) as renderer:
+                record = server.import_pdf(data, 'original.pdf')
+                self.assertEqual(server.import_pdf(data, 'original.pdf'), record)
+                self.assertEqual(renderer.call_count, 1)
+                source = root / record['pages'][0]['source']
+                source.unlink()
+                self.assertEqual(server.import_pdf(data, 'original.pdf'), record)
+                self.assertEqual(renderer.call_count, 2)
+                (source.parent / 'preview_info.json').write_text('{')
+                self.assertEqual(server.import_pdf(data, 'original.pdf'), record)
+                self.assertEqual(renderer.call_count, 3)
+
     def test_model_rejects_ambiguous_enabled_value(self):
         doc = copy.deepcopy(server.model_doc())
         doc['anchors'][0]['enabled'] = 'false'
