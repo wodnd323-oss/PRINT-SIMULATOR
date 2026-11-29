@@ -2,7 +2,9 @@
 import argparse,os,sys,subprocess,json,pathlib
 def main():
  p=argparse.ArgumentParser();p.add_argument('--audit',type=pathlib.Path,required=True);p.add_argument('--out',type=pathlib.Path,required=True);a=p.parse_args()
- root=a.audit.resolve();app=root/'released_app';a.out.mkdir(parents=True,exist_ok=True)
+ root=a.audit.resolve();app=root/'released_app';
+ assert os.name=='nt' and pathlib.Path(sys.executable).resolve()==(app/'runtime/python/python.exe').resolve(),'Use candidate bundled Windows Python'
+ a.out.mkdir(parents=True,exist_ok=True)
  env=dict(os.environ,HARDYS_APP=str(app),PYTHONDONTWRITEBYTECODE='1',PYTHONIOENCODING='utf-8')
  checks={}
  def run(name,args):
@@ -32,6 +34,35 @@ def main():
  usage=precision['checks']['unused_icc_provenance']
  assert usage['both_pixels_match_fogra_assumption'] and not usage['assumption_flag_changes_with_only_unused_resource']
  checks['PI']=precision
+ sys.path.insert(0,str(app))
+ import numpy as np
+ from PIL import Image,ImageCms
+ import io
+ from proof_rgb_image import read_image_srgb
+ with Image.open(root/'proof_inputs/inputs/gray16_icc_linear.png') as im:icc=im.info['icc_profile']
+ native=Image.fromarray(np.arange(65536,dtype=np.uint16).reshape(256,256))
+ ramp=a.out/'gray16_all_codes.png';native.save(ramp,icc_profile=icc)
+ actual,meta=read_image_srgb(ramp)
+ expected=ImageCms.profileToProfile(native,ImageCms.ImageCmsProfile(io.BytesIO(icc)),ImageCms.createProfile('sRGB'),outputMode='RGB',renderingIntent=1,flags=ImageCms.Flags.BLACKPOINTCOMPENSATION)
+ assert np.array_equal(np.asarray(actual),np.asarray(expected))
+ assert any('8비트' in text for text in meta['input_warnings'])
+ checks['gray16_all_65536_codes']={'max_rgb_difference':0,'metadata':meta}
+ from pypdf import PdfReader,PdfWriter
+ from pypdf.generic import DecodedStreamObject,NameObject
+ import proof_pdf
+ fixture=root/'proof_inputs/inputs/unprofiled_cmyk_unused_gracol_resource.pdf'
+ reader=PdfReader(fixture);discovered,_=proof_pdf.object_icc_profiles(reader);used,_=proof_pdf.object_icc_profiles(reader,used_only=True)
+ assert len(discovered)==1 and not used
+ writer=PdfWriter();writer.add_page(reader.pages[0])
+ content=DecodedStreamObject();content.set_data(reader.pages[0].get_contents().get_data().replace(b'/DeviceCMYK cs',b'/Unused cs'))
+ writer.pages[0][NameObject('/Contents')]=writer._add_object(content)
+ used_path=a.out/'used_icc.pdf'
+ with used_path.open('wb') as f:writer.write(f)
+ used,_=proof_pdf.object_icc_profiles(PdfReader(used_path),used_only=True);assert len(used)==1
+ checks['used_vs_registered_icc']={'registered':1,'unused_confirmed':0,'used_confirmed':1}
  (a.out/'CANDIDATE_VERIFICATION.json').write_text(json.dumps({'all_pass':True,'app':str(app),'checks':checks},ensure_ascii=False,indent=2)+'\n',encoding='utf8')
- print('Candidate regression checks passed')
+ print(json.dumps({'all_pass':True,'ui_checks':len(ui['checks']),'gray16_max_rgb_difference':precision['checks']['gray16']['max_rgb_difference'],
+ 'unused_icc_pixels_unchanged':usage['both_pixels_match_fogra_assumption'],
+ 'thin_identity':geo['tests']['thin_identity'],
+ 'tac_saved_png':{k:{'max_percent':r['actual_saved_png_max_ink_percent'],'exceeding_pixels':r['pixels_exceeding_requested_limit']} for k,r in tac['variants'].items()}},ensure_ascii=False))
 if __name__=='__main__':main()

@@ -90,7 +90,7 @@ async function uploadTargetImage(file){
   if(!file)return;if(gradientState.running||gradientState.uploading)return;
   if(!/\.(png|jpe?g)$/i.test(file.name)){gradientMessage('목표 이미지는 PNG 또는 JPG를 선택해 주세요.');return;}
   if(file.size>220*1024*1024){gradientMessage('220MB 이하 이미지를 선택해 주세요.');return;}
-  gradientState.uploading=true;gradientResetResult();gradientMessage('목표 이미지의 색상 프로파일을 읽고 있습니다…');
+  gradientState.uploading=true;gradientState.colorPickSequence=(gradientState.colorPickSequence||0)+1;resetInverseResult();gradientResetResult();gradientMessage('목표 이미지의 색상 프로파일을 읽고 있습니다…');
   $('calculateGradient').disabled=true;
   try{
     const r=await request('/api/photo?name='+encodeURIComponent(file.name),{body:file,type:file.type||'application/octet-stream'});
@@ -138,7 +138,7 @@ function bindGradient(){
   $('gradientCompareVariant').onchange=e=>selectGradientVariant(e.target.value);
   ['inverseMode','inverseTac','strength'].forEach(id=>$(id).addEventListener('change',gradientResetResult));
   $('targetImageInput').onchange=e=>{const file=e.target.files[0];e.target.value='';uploadTargetImage(file);};
-  $('calculateGradient').onclick=runGradient;$('targetImageTool').onchange=()=>{gradientState.rect=null;gradientState.line=[];gradientResetResult();paintTargetImage();gradientMessage($('targetImageTool').value==='color'?'목표로 사용할 단색 위치를 클릭하세요.':$('targetImageTool').value==='line'?'색상 1과 색상 2 위치를 차례로 클릭하세요.':$('targetImageTool').value==='rect'?'그라데이션만 있는 부분을 드래그하세요.':'전체 그림을 분석합니다.');};
+  $('calculateGradient').onclick=runGradient;$('targetImageTool').onchange=()=>{gradientState.colorPickSequence=(gradientState.colorPickSequence||0)+1;resetInverseResult();gradientState.rect=null;gradientState.line=[];gradientResetResult();paintTargetImage();gradientMessage($('targetImageTool').value==='color'?'목표로 사용할 단색 위치를 클릭하세요.':$('targetImageTool').value==='line'?'색상 1과 색상 2 위치를 차례로 클릭하세요.':$('targetImageTool').value==='rect'?'그라데이션만 있는 부분을 드래그하세요.':'전체 그림을 분석합니다.');};
   const canvas=$('targetImageCanvas');canvas.onpointerdown=async e=>{
     if(!gradientState.image||gradientState.running||gradientState.uploading)return;const p=gradientPosition(e),tool=$('targetImageTool').value;
     if(tool==='rect'){gradientState.drag=[...p,...p];canvas.setPointerCapture(e.pointerId);}

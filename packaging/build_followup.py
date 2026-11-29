@@ -7,7 +7,7 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--base',type=Path,required=True);p.add_argument('--out',type=Path,required=True);a=p.parse_args()
  assert sha(a.base.read_bytes())==BASE_SHA
  root=Path(__file__).resolve().parents[1];a.out.mkdir(parents=True,exist_ok=True)
- paths=['web/app.js','web/gradient.js','inverse_gradient.py','proof_rgb_image.py','proof_pdf.py','server.py']
+ paths=['web/app.js','web/gradient.js','inverse_gradient.py','proof_rgb_image.py','proof_pdf.py','server.py','startup_state.py','web/index.html','web/followup_20261130.html']
  overlays={n:(root/'source'/n).read_bytes() for n in paths}
  with zipfile.ZipFile(a.base) as z:
   entries={n.split('/',1)[1]:z.read(n) for n in z.namelist() if not n.endswith('/')}
