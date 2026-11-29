@@ -128,17 +128,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'ICC provenance or precision regression' }
           & $python verification/v11_2_followup/test_backend_review.py $app
           if ($LASTEXITCODE -ne 0) { throw 'Backend regression' }
-          $oldApp = (Resolve-Path downloads/r1/HARDYS_PrintSimulator_v11_2_Followup).Path
-          & "$oldApp/runtime/python/python.exe" verification/v11_2_followup/benchmark_model_review.py $oldApp evidence/r1/model_perf.json
-          if ($LASTEXITCODE -ne 0) { throw 'R1 performance baseline failed' }
-          & $python verification/v11_2_followup/benchmark_model_review.py $app evidence/after/model_perf.json --compare evidence/r1/model_perf.json
+          $oldApp = (Resolve-Path downloads/r2/HARDYS_PrintSimulator_v11_2_Followup_R2).Path
+          & "$oldApp/runtime/python/python.exe" verification/v11_2_followup/benchmark_model_review.py $oldApp evidence/r2/model_perf.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 performance baseline failed' }
+          & $python verification/v11_2_followup/benchmark_model_review.py $app evidence/after/model_perf.json --compare evidence/r2/model_perf.json
           if ($LASTEXITCODE -ne 0) { throw 'Photo performance or equivalence check failed' }
           & $python verification/v11_2_followup/test_gradient_review.py --app $app
           if ($LASTEXITCODE -ne 0) { throw 'Gradient boundaries regression' }
           foreach ($count in 13,128) {
-            & "$oldApp/runtime/python/python.exe" verification/v11_2_followup/test_gradient_review.py --app $oldApp --benchmark $count --receipt "evidence/r1/gradient-$count.json"
-            if ($LASTEXITCODE -ne 0) { throw "R1 gradient benchmark failed ($count)" }
-            & $python verification/v11_2_followup/test_gradient_review.py --app $app --benchmark $count --receipt "evidence/after/gradient-$count.json" --compare "evidence/r1/gradient-$count.json"
+            & "$oldApp/runtime/python/python.exe" verification/v11_2_followup/test_gradient_review.py --app $oldApp --benchmark $count --receipt "evidence/r2/gradient-$count.json"
+            if ($LASTEXITCODE -ne 0) { throw "R2 gradient benchmark failed ($count)" }
+            & $python verification/v11_2_followup/test_gradient_review.py --app $app --benchmark $count --receipt "evidence/after/gradient-$count.json" --compare "evidence/r2/gradient-$count.json"
             if ($LASTEXITCODE -ne 0) { throw "Gradient benchmark/equivalence check failed ($count)" }
           }
       - name: Install Chromium for actual UI interactions
