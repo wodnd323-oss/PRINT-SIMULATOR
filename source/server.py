@@ -63,6 +63,24 @@ def safe_asset(name):
     p=(BASE/name).resolve()
     if not p.is_relative_to(BASE) or p.parts[len(BASE.parts)] not in ['assets','renders','exports'] or not p.is_file():raise ValueError('이미지 경로가 올바르지 않습니다.')
     return p
+def sample_asset(asset,xy):
+    import numpy as np
+    im,_=read_srgb(safe_asset(asset))
+    if not isinstance(xy,list) or len(xy)!=2 or any(type(v) is not int for v in xy):
+        raise ValueError('기준점 좌표를 확인해 주세요.')
+    x,y=xy
+    if not(0<=x<im.width and 0<=y<im.height):raise ValueError('이미지 안쪽을 선택해 주세요.')
+    pixels=np.asarray(im.crop((max(0,x-3),max(0,y-3),min(im.width,x+4),min(im.height,y+4)))).reshape(-1,3)
+    return {'rgb':np.rint(np.median(pixels,axis=0)).astype(int).tolist(),'xy':[x,y],'asset':asset}
+
+def validate_sample_provenance(doc):
+    for anchor in doc['anchors']:
+        if anchor.get('sample_method')!='median7x7_srgb_v1':continue
+        for side,asset_key in [('source','reference_asset'),('target','photo_asset')]:
+            actual=sample_asset(anchor.get(asset_key,''),anchor.get(side+'_xy'))
+            if actual['rgb']!=anchor[side+'_rgb']:
+                raise ValueError('기준점의 색·좌표·원본 파일이 일치하지 않습니다. 해당 위치를 다시 선택해 주세요.')
+
 def source_spaces(reader):
     counts={'DeviceRGB':0,'DeviceCMYK':0,'Separation':0,'ICCBased':0};seen=set()
     def walk(value,depth=0):
@@ -249,14 +267,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(job(lambda:inverse_gradient(filename,payload,document)))
             if route=='/api/preview':return self.send_json(job(lambda:preview(payload)))
             if route=='/api/pick':
-                im,_=read_srgb(safe_asset(payload['asset']));x=int(payload['x']);y=int(payload['y'])
-                if not(0<=x<im.width and 0<=y<im.height):raise ValueError('이미지 안쪽을 선택해 주세요.')
-                import numpy as np
-                pixels=np.asarray(im.crop((max(0,x-3),max(0,y-3),min(im.width,x+4),min(im.height,y+4)))).reshape(-1,3)
-                return self.send_json({'rgb':np.rint(np.median(pixels,axis=0)).astype(int).tolist(),'xy':[x,y]})
+                return self.send_json(sample_asset(payload['asset'],[int(payload['x']),int(payload['y'])]))
             if route in ['/api/calibration','/api/reset']:
                 doc=load_json(BASE/'default_calibration.json') if route.endswith('reset') else payload
-                doc=copy.deepcopy(validate_model(doc));PhotoModel(doc)
+                doc=copy.deepcopy(validate_model(doc));validate_sample_provenance(doc);PhotoModel(doc)
                 with LOCK:
                     stamp=datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f');write_json(BASE/'state/history'/(stamp+'.json'),model_doc());write_json(MODEL_PATH,doc)
                 return self.send_json({'saved':True,'calibration':doc})

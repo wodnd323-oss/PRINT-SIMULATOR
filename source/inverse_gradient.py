@@ -1,5 +1,5 @@
 """Read a target gradient and jointly fit printable RGB gradient stops."""
-import hashlib,json,math,pathlib
+import hashlib,json,math,pathlib,itertools
 import numpy as np
 from PIL import Image,ImageCms
 from color_model import PhotoModel,SRGB,rgb_to_lab,save_srgb
@@ -27,7 +27,17 @@ def _quantized_ramp(stops):
             if delta[c]:cuts.extend(((np.arange(min(a[c],b[c]),max(a[c],b[c]))+.5-a[c])/delta[c]).tolist())
         cuts=np.unique(cuts)
         positions=np.r_[cuts,(cuts[:-1]+cuts[1:])/2,np.clip(cuts-1e-12,0,1),np.clip(cuts+1e-12,0,1)]
-        segments.append(np.rint(a+positions[:,None]*delta).astype(int))
+        samples=a+positions[:,None]*delta
+        segments.append(np.rint(samples).astype(int))
+        # At coincident half-code crossings, global interpolation can round
+        # channels to different sides. Include every tie combination, not only
+        # a common +/- epsilon applied to all channels.
+        for row in a+cuts[:,None]*delta:
+            choices=[]
+            for value in row:
+                low=math.floor(value)
+                choices.append([low,low+1] if abs(value-low-.5)<1e-9 else [round(value)])
+            segments.append(np.array(list(itertools.product(*choices)),dtype=int))
     return np.unique(np.vstack(segments),axis=0)
 
 def _analyze(filename,payload):
@@ -56,7 +66,9 @@ def _analyze(filename,payload):
         x0,x1=sorted([int(values[0]),int(values[2])]);y0,y1=sorted([int(values[1]),int(values[3])])
         if not(0<=x0<x1<=w and 0<=y0<y1<=h) or x1-x0<4 or y1-y0<4:raise ValueError('이미지 안에서 조금 더 넓은 영역을 선택해 주세요.')
         bounds=[x0,y0,x1,y1]
-    crop=im.crop(tuple(bounds));thumb=crop.copy();thumb.thumbnail((180,180))
+    crop=im.crop(tuple(bounds))
+    # Sample each axis independently: never average a short axis into one row.
+    thumb=crop.resize((min(crop.width,180),min(crop.height,180)),Image.Resampling.BOX)
     a=np.asarray(thumb,dtype=float);hh,ww=a.shape[:2]
     yy,xx=np.meshgrid(np.linspace(0,1,hh),np.linspace(0,1,ww),indexing='ij')
     coordinates=np.stack([np.ones_like(xx),xx,yy],axis=-1).reshape(-1,3);pixels=a.reshape(-1,3)
@@ -121,7 +133,8 @@ def _analyze(filename,payload):
     info={'selection':'rect' if rect is not None else 'auto','rect':bounds,'start_label':start,'end_label':end,'direction':start+' → '+end,'style':style,'css_angle':round(angle,1),'orientation_method':orientation_method,'spatial_residual_delta_e76':round(residual,2),'flat_image':bool(np.max(np.std(pixels,axis=0))<=1)}
     info.update(geometry)
     info['rect_coordinate_convention']='left, top inclusive; right, bottom exclusive'
-    preview=crop.copy();preview.thumbnail((700,300))
+    preview=crop.resize((min(crop.width,700),min(crop.height,300)),Image.Resampling.BOX)
+    info['preview_sampling']='axes capped independently; short-axis pixels preserved'
     return target,axis,preview,info
 
 def inverse_gradient(filename,payload,document):
@@ -226,7 +239,14 @@ def inverse_gradient(filename,payload,document):
     t=(xx*axis[0]+yy*axis[1]-np.minimum(axis,0).sum())/np.abs(axis).sum()
     def previews(record,name):
         input_pixels=np.clip(np.rint(_curve([s['input_rgb'] for s in record['stops']],t.reshape(-1))),0,255).astype(np.uint8).reshape(ph,pw,3)
-        output_pixels=forward(input_pixels.reshape(-1,3))[0].astype(np.uint8).reshape(ph,pw,3)
+        predicted,actual_ink=forward(input_pixels.reshape(-1,3))
+        actual_max=int(actual_ink.sum(axis=1).max())
+        if actual_max>limit:raise ValueError('저장 이미지의 잉크량 검증에 실패했습니다. 결과를 사용하지 마세요.')
+        output_pixels=predicted.astype(np.uint8).reshape(ph,pw,3)
+        errors=np.linalg.norm(rgb_to_lab(output_pixels)-rgb_to_lab(np.asarray(target_preview)),axis=-1)
+        record['saved_png_max_ink_percent']=float(actual_max*100/255)
+        record['saved_png_mean_delta_e76']=float(errors.mean())
+        record['saved_png_max_delta_e76']=float(errors.max())
         save_srgb(Image.fromarray(input_pixels),out/(name+'_input.png'));save_srgb(Image.fromarray(output_pixels),out/(name+'_predicted.png'))
         record['input_preview']=(out/(name+'_input.png')).relative_to(BASE).as_posix();record['predicted_preview']=(out/(name+'_predicted.png')).relative_to(BASE).as_posix()
     previews(two,'two')

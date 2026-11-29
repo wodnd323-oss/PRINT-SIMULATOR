@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);
-const state={catalog:null,calibration:null,current:null,page:0,preview:null,photo:null,photoName:'7번 파란 케이스',sourcePick:null,targetPick:null,busy:false,sequence:0,inverseSequence:0,colorSequence:0,colorKind:'rgb'};
+const state={catalog:null,calibration:null,current:null,page:0,preview:null,photo:null,photoName:'7번 파란 케이스',sourcePick:null,targetPick:null,busy:false,sequence:0,inverseSequence:0,colorSequence:0,colorKind:'rgb',pickSequence:{source:0,target:0},calibrationSequence:0,calibrationQueue:Promise.resolve(),confirmedCalibration:null};
 const assetURL=p=>'/'+p.split('/').map(encodeURIComponent).join('/');
 const safeText=value=>String(value??'');
 function status(text,busy=false){$('status').textContent=text;$('status').classList.toggle('busy',busy);}
@@ -79,8 +79,9 @@ async function importFile(file,kind='auto'){
   try{const j=await request('/api/'+kind+'?name='+encodeURIComponent(file.name),{body:file,type:kind==='pdf'?'application/pdf':file.type||'application/octet-stream'});const record=await waitJob(j.job);const prior=state.catalog.cases.findIndex(c=>c.id===record.id);if(prior>=0)state.catalog.cases[prior]=record;else state.catalog.cases.push(record);fillCases();await selectCase(record.id);if(record.gamut_info)status(record.gamut_info.gamut_check_applicable===false?'CMYK 이미지 비교 준비 완료':'색역 초과 예상 '+record.gamut_info.gamut_alarm_percent+'%');return true;}
   catch(e){error(e.message);status('파일 확인 필요');return false;}finally{busy(false);}
 }
-function clearPicks(){state.sourcePick=null;state.targetPick=null;['source','target'].forEach(side=>{$(side+'Swatch').style.background='white';$(side+'Value').textContent=side==='source'?'왼쪽 그림을 클릭하세요':'기준 사진을 클릭하세요';});}
+function clearPicks(){state.pickSequence.source++;state.pickSequence.target++;state.sourcePick=null;state.targetPick=null;['source','target'].forEach(side=>{$(side+'Swatch').style.background='white';$(side+'Value').textContent=side==='source'?'왼쪽 그림을 클릭하세요':'기준 사진을 클릭하세요';});}
 function paintAnchors(){
+  if(!state.confirmedCalibration)state.confirmedCalibration=JSON.parse(JSON.stringify(state.calibration));
   const tbody=$('anchorRows');tbody.replaceChildren();let enabled=0;
   state.calibration.anchors.forEach((a,index)=>{
     if(a.enabled!==false)enabled++;const tr=document.createElement('tr');tr.classList.toggle('disabled',a.enabled===false);
@@ -94,14 +95,39 @@ function paintAnchors(){
   document.querySelector('.unverified').textContent=hasGreen?'녹색 기준 추가됨 · 전체색 추정에 반영':'녹색 기준 미등록 · 전체 경향으로 추정';
   const s=state.calibration.comparison_statistics;$('modelStats').textContent=s?'초기 기준 구성: '+s.patches+'개 사진 대응 표본을 '+s.anchors+'개 색 기준으로 묶었습니다. 이 통계는 같은 사진을 사용한 비교이며, 독립적인 인쇄 검증 결과가 아닙니다.':'';
 }
-async function saveCalibration(){
-  error('');try{const result=await request('/api/calibration',{payload:state.calibration});state.calibration=result.calibration;invalidatePredictions();paintAnchors();await refreshPreview();}catch(e){error(e.message);}
+async function saveCalibration(document=state.calibration,route='/api/calibration'){
+  const sequence=++state.calibrationSequence;
+  const snapshot=JSON.parse(JSON.stringify(document));
+  invalidatePredictions();error('');
+  // One writer: server persistence follows user order, including slow responses.
+  const save=state.calibrationQueue.then(async()=>{
+    try{
+      const result=await request(route,{payload:snapshot});
+      state.confirmedCalibration=JSON.parse(JSON.stringify(result.calibration));
+      if(sequence===state.calibrationSequence){state.calibration=result.calibration;paintAnchors();await refreshPreview();}
+      return true;
+    }catch(e){
+      if(sequence===state.calibrationSequence){
+        state.calibration=JSON.parse(JSON.stringify(state.confirmedCalibration));
+        paintAnchors();error(e.message);
+      }
+      return false;
+    }
+  });
+  state.calibrationQueue=save.catch(()=>false);return save;
 }
 async function pick(event,side){
   if(!$('pickMode').checked||state.busy)return;const im=event.currentTarget,rect=im.getBoundingClientRect();if(!im.naturalWidth)return;
   const x=Math.floor((event.clientX-rect.left)/rect.width*im.naturalWidth),y=Math.floor((event.clientY-rect.top)/rect.height*im.naturalHeight);
-  try{const result=await request('/api/pick',{payload:{asset:side==='source'?currentPage().source:state.photo,x,y}});state[side+'Pick']=result;$(side+'Swatch').style.background='rgb('+result.rgb.join(',')+')';$(side+'Value').textContent=result.rgb.join(' · ');}
-  catch(e){error(e.message);}
+  const asset=side==='source'?currentPage().source:state.photo,sequence=++state.pickSequence[side];
+  state[side+'Pick']=null;
+  const current=()=>sequence===state.pickSequence[side]&&asset===(side==='source'?currentPage().source:state.photo);
+  try{
+    const result=await request('/api/pick',{payload:{asset,x,y}});
+    if(!current())return;
+    state[side+'Pick']={...result,asset};
+    $(side+'Swatch').style.background='rgb('+result.rgb.join(',')+')';$(side+'Value').textContent=result.rgb.join(' · ');
+  }catch(e){if(current())error(e.message);}
 }
 async function saveBlob(blob,name,mime){
   if('showSaveFilePicker' in window){
@@ -188,9 +214,9 @@ function inverseText(r){
     '수치 검색에서 찾은 가까운 후보이며, 실제 인쇄의 정확도나 전역 최적해를 보장하지 않습니다. 새 색의 사진 보정은 외삽 추정입니다. ΔE76의 2·5 구분은 프로그램 안내 기준입니다.'].join('\n');
 }
 async function runInverse(){
-  if(gradientState.running||gradientState.uploading||$('calculateInverse').disabled)return;
+  if(gradientState.running||gradientState.uploading)return;
   const sequence=++state.inverseSequence;state.inverse=null;
-  const controls=['calculateInverse','inversePicker','inverseHex','inverseMode','inverseTac'];
+  const controls=[];
   try{
     const value=$('inverseHex').value.trim();if(!/^#[0-9a-f]{6}$/i.test(value))throw Error('목표색을 #D80202 형식으로 입력해 주세요.');
     $('inversePicker').value=value;controls.forEach(id=>$(id).disabled=true);$('inverseError').textContent='목표색에 가까운 입력색을 계산하고 있습니다…';$('inverseResult').hidden=true;
@@ -206,7 +232,7 @@ async function runInverse(){
     $('inverseScope').textContent=r.model_mode==='icc'?'별도 FOGRA39 ICC 표준 예상색을 기준으로 역산했습니다.': 'RGB 추천: '+singleSupportText(g.reference_support)+' CMYK 추천: '+singleSupportText(c.reference_support);
     $('inverseError').textContent='';$('inverseResult').hidden=false;
   }catch(e){if(sequence===state.inverseSequence)$('inverseError').textContent=e.message;}
-  finally{controls.forEach(id=>$(id).disabled=false);}
+  finally{if(sequence===state.inverseSequence)controls.forEach(id=>$(id).disabled=false);}
 }
 
 function bind(){
@@ -214,8 +240,8 @@ function bind(){
   bindViewer();
   bindGradient();
   $('inverseDialogBtn').onclick=()=>{$('inverseDialog').showModal();invalidatePredictions();};$('closeInverse').onclick=()=>$('inverseDialog').close();
-  $('calculateInverse').onclick=runInverse;$('inversePicker').oninput=()=>{$('inverseHex').value=$('inversePicker').value;resetInverseResult();};
-  $('inverseHex').oninput=resetInverseResult;$('inverseHex').onkeydown=e=>{if(e.key==='Enter')runInverse();};
+  $('calculateInverse').onclick=runInverse;$('inversePicker').oninput=()=>{$('inverseHex').value=$('inversePicker').value;runInverse();};
+  $('inverseHex').oninput=()=>{resetInverseResult();if(/^#[0-9a-f]{6}$/i.test($('inverseHex').value.trim()))runInverse();};$('inverseHex').onkeydown=e=>{if(e.key==='Enter')runInverse();};
   ['inverseMode','inverseTac'].forEach(id=>$(id).onchange=resetInverseResult);
   $('saveInverseTxt').onclick=async()=>{try{if(state.inverse)await saveBlob(new Blob([inverseText(state.inverse)],{type:'text/plain'}),'HARDYS_inverse_color.txt','text/plain');}catch(e){$('inverseError').textContent=e.message;}};
   $('checkRecommendedRgb').onclick=()=>verifyRecommendedColor('rgb');$('checkRecommendedCmyk').onclick=()=>verifyRecommendedColor('cmyk');
@@ -229,18 +255,20 @@ function bind(){
   $('rangeBtn').onclick=()=>{$('viewSelect').value=$('viewSelect').value==='range'?'matched':'range';paintView();};
   $('pickMode').onchange=()=>{const value=$('pickMode').checked;['beforeImage','photoImage'].forEach(id=>$(id).classList.toggle('pick',value));};
   $('beforeImage').onclick=e=>pick(e,'source');$('photoImage').onclick=e=>pick(e,'target');
-  $('photoInput').onchange=async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;busy(true,'기준 사진의 색상 프로파일 해석 중…');try{const r=await request('/api/photo?name='+encodeURIComponent(file.name),{body:file,type:file.type});state.photo=r.photo;state.photoName=r.name;$('photoImage').src=assetURL(r.photo);$('photoCaption').textContent=r.name+' · '+r.info.source_profile+' → sRGB'+(r.info.profile_assumed?' (프로파일 가정)':'')+(r.info.input_warnings?.length?' · '+r.info.input_warnings.join(' '):'');state.targetPick=null;$('targetValue').textContent='기준 사진을 클릭하세요';status('사진 변경 완료 · 기준점을 새로 추가하세요');}catch(e){error(e.message);}finally{busy(false);}};
+  $('photoInput').onchange=async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;busy(true,'기준 사진의 색상 프로파일 해석 중…');try{const r=await request('/api/photo?name='+encodeURIComponent(file.name),{body:file,type:file.type});state.photo=r.photo;state.photoName=r.name;$('photoImage').src=assetURL(r.photo);$('photoCaption').textContent=r.name+' · '+r.info.source_profile+' → sRGB'+(r.info.profile_assumed?' (프로파일 가정)':'')+(r.info.input_warnings?.length?' · '+r.info.input_warnings.join(' '):'');state.pickSequence.target++;state.targetPick=null;$('targetValue').textContent='기준 사진을 클릭하세요';status('사진 변경 완료 · 기준점을 새로 추가하세요');}catch(e){error(e.message);}finally{busy(false);}};
   $('addAnchor').onclick=async()=>{
     if(!state.sourcePick||!state.targetPick){error('색 선택 모드를 켠 뒤 왼쪽 예상색과 기준 사진에서 같은 인쇄 요소를 각각 클릭해 주세요.');return;}
+    if(state.sourcePick.asset!==currentPage().source||state.targetPick.asset!==state.photo){clearPicks();error('파일이 바뀌었습니다. 같은 위치의 색을 다시 선택해 주세요.');return;}
+    if(state.calibration.anchors.length>=128){error('기준점은 최대 128개입니다. 기존 점을 편집해 주세요.');return;}
     const label=$('anchorLabel').value.trim()||'직접 선택한 색 '+(state.calibration.anchors.length+1);
-    state.calibration.anchors.push({id:'user_'+Date.now(),label,group:state.current.name+' / '+state.photoName,source_rgb:state.sourcePick.rgb,target_rgb:state.targetPick.rgb,source_xy:state.sourcePick.xy,target_xy:state.targetPick.xy,reference_asset:currentPage().source,photo_asset:state.photo,enabled:true,sample_count:1});
-    await saveCalibration();$('anchorLabel').value='';clearPicks();
+    state.calibration.anchors.push({id:'user_'+Date.now(),label,group:state.current.name+' / '+state.photoName,source_rgb:state.sourcePick.rgb,target_rgb:state.targetPick.rgb,source_xy:state.sourcePick.xy,target_xy:state.targetPick.xy,reference_asset:currentPage().source,photo_asset:state.photo,enabled:true,sample_count:1,sample_method:'median7x7_srgb_v1'});
+    if(await saveCalibration()){$('anchorLabel').value='';clearPicks();}
   };
   $('savePng').onclick=async()=>{if(!state.preview)return;try{const selected=state.displayOutput;const response=await fetch(assetURL(selected.path));if(!response.ok)throw Error('결과 PNG를 읽지 못했습니다. 다시 계산해 주세요.');await saveBlob(await response.blob(),selected.name,'image/png');}catch(e){error(e.message);}};
   $('openPng').onclick=()=>{if(state.preview)window.open(assetURL(state.displayOutput.path),'_blank','noopener');};
   $('saveModel').onclick=async()=>{try{await saveBlob(new Blob([JSON.stringify(state.calibration,null,2)],{type:'application/json'}),'HARDYS_photo_calibration.json','application/json');}catch(e){error(e.message);}};
-  $('loadModel').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const doc=JSON.parse(await f.text());if(!Array.isArray(doc.anchors))throw Error('올바른 보정 기준 JSON이 아닙니다.');const result=await request('/api/calibration',{payload:doc});state.calibration=result.calibration;invalidatePredictions();paintAnchors();await refreshPreview();}catch(e){error(e.message);}};
-  $('resetModel').onclick=async()=>{try{const result=await request('/api/reset',{payload:{}});state.calibration=result.calibration;invalidatePredictions();paintAnchors();await refreshPreview();}catch(e){error(e.message);}};
+  $('loadModel').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const doc=JSON.parse(await f.text());if(!Array.isArray(doc.anchors))throw Error('올바른 보정 기준 JSON이 아닙니다.');await saveCalibration(doc);}catch(e){error(e.message);}};
+  $('resetModel').onclick=async()=>{try{await saveCalibration({},'/api/reset');}catch(e){error(e.message);}};
   $('colorDialogBtn').onclick=()=>{$('colorDialog').showModal();checkColor(state.colorKind);};$('closeColor').onclick=()=>$('colorDialog').close();
   $('colorDialog').addEventListener('close',()=>resetColorResult());
   $('colorMode').onchange=()=>{updateColorModeDescription();checkColor(state.colorKind);};

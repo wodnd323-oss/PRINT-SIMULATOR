@@ -40,7 +40,7 @@ def same_cmyk_input_characterization(source,target):
  a=source.tobytes();b=target.tobytes()
  return a[16:20]==b'CMYK' and all(a[x:y]==b[x:y] for x,y in ((8,24),(36,40),(44,48),(56,80))) and same_cmyk_characterization(source,target)
 
-def object_icc_profiles(reader,proof_profile=None):
+def object_icc_profiles(reader,proof_profile=None,used_only=False):
  """Describe embedded object profiles without changing rendering or defaults."""
  found={};seen=set();warnings=[]
  def visit(value):
@@ -64,7 +64,55 @@ def object_icc_profiles(reader,proof_profile=None):
   elif isinstance(obj,dict):
    for name,child in obj.items():
     if name not in ('/Parent','/P','/Contents','/Metadata','/OutputIntents','/DestOutputProfile'):visit(child)
- for page in reader.pages:visit(page.get('/Resources',{}))
+ def resolve(value):return value.get_object() if hasattr(value,'get_object') else value
+ def selected_space(value,resources,trail=None):
+  trail=set() if trail is None else trail
+  value=resolve(value)
+  if isinstance(value,str):
+   spaces=resolve(resources.get('/ColorSpace',{}))
+   if value in spaces and value not in trail:
+    selected_space(spaces[value],resources,trail|{value})
+   return
+  visit(value)
+ active=set()
+ def content(stream,resources):
+  from pypdf.generic import ContentStream
+  resources=resolve(resources)
+  key=id(resolve(stream))
+  if key in active:return
+  active.add(key)
+  try:
+   for operands,operator in ContentStream(stream,reader).operations:
+    if operator in (b'cs',b'CS') and operands:selected_space(operands[0],resources)
+    elif operator in (b'k',b'K',b'rg',b'RG',b'g',b'G'):
+     default={b'k':'/DefaultCMYK',b'K':'/DefaultCMYK',b'rg':'/DefaultRGB',b'RG':'/DefaultRGB',b'g':'/DefaultGray',b'G':'/DefaultGray'}[operator]
+     selected_space(default,resources)
+    elif operator==b'Do' and operands:
+     obj=resolve(resolve(resources.get('/XObject',{})).get(operands[0],{}))
+     local=resolve(obj.get('/Resources',resources))
+     if obj.get('/Subtype')=='/Form':content(obj,local)
+     elif obj.get('/Subtype')=='/Image':
+      selected_space(obj.get('/ColorSpace'),resources)
+      mask=resolve(obj.get('/SMask',{}))
+      if isinstance(mask,dict):selected_space(mask.get('/ColorSpace'),resources)
+    elif operator==b'sh' and operands:
+     shading=resolve(resolve(resources.get('/Shading',{})).get(operands[0],{}))
+     selected_space(shading.get('/ColorSpace'),resources)
+    elif operator==b'INLINE IMAGE':
+     settings=operands.get('settings',{})
+     selected_space(settings.get('/CS',settings.get('/ColorSpace')),resources)
+    elif operator in (b'scn',b'SCN') and operands and isinstance(operands[-1],str):
+     pattern=resolve(resolve(resources.get('/Pattern',{})).get(operands[-1],{}))
+     if pattern.get('/PatternType')==1:content(pattern,resolve(pattern.get('/Resources',resources)))
+     elif pattern.get('/PatternType')==2:
+      selected_space(resolve(pattern.get('/Shading',{})).get('/ColorSpace'),resources)
+  except Exception:
+   warnings.append('PDF 콘텐츠의 ICC 사용 추적을 완전히 확인하지 못했습니다. 발견 목록을 실제 픽셀 사용 목록으로 간주하지 마세요.')
+  finally:active.remove(key)
+ for page in reader.pages:
+  if used_only:
+   if page.get('/Contents') is not None:content(page['/Contents'],page.get('/Resources',{}))
+  else:visit(page.get('/Resources',{}))
  return list(found.values()),list(dict.fromkeys(warnings))
 
 def render(pdf,out=None,profile=None,dpi=120):
@@ -88,7 +136,9 @@ def render(pdf,out=None,profile=None,dpi=120):
  absolute=ImageCms.buildTransformFromOpenProfiles(p,srgb,'CMYK','RGB',renderingIntent=3)
  srgb_path=out/'sRGB.icc';srgb_path.write_bytes(srgb.tobytes())
  defaults={'CMYK':profile,'RGB':srgb_path,'Gray':BASE/'runtime/ghostscript/iccprofiles/default_gray.icc'}
- embedded=None;embedded_description=None;object_profiles,warnings=object_icc_profiles(reader,p)
+ embedded=None;embedded_description=None;discovered_profiles,warnings=object_icc_profiles(reader,p)
+ object_profiles,usage_warnings=object_icc_profiles(reader,p,used_only=True)
+ warnings.extend(usage_warnings)
  for ref in reader.trailer['/Root'].get('/OutputIntents',[]):
   oi=ref.get_object();stream=oi.get('/DestOutputProfile')
   if stream:
@@ -146,10 +196,10 @@ def render(pdf,out=None,profile=None,dpi=120):
  rgb_label='sRGB' if defaults['RGB']==srgb_path else default_names['RGB']
  gray_label='번들 ICC' if defaults['Gray']==BASE/'runtime/ghostscript/iccprofiles/default_gray.icc' else default_names['Gray']
  description=('객체 ICC: '+object_names+' · ' if object_names else '')+'기본값: RGB '+rgb_label+' · CMYK '+default_names['CMYK']+' · Gray '+gray_label
- note=('객체 내장 ICC를 우선 해석. ' if object_names else '')+('내장 Output Intent 적용. ' if embedded else 'Output Intent 없음. ')
+ note=('콘텐츠에서 참조한 객체 ICC를 우선 해석. ' if object_names else '')+('내장 Output Intent 적용. ' if embedded else 'Output Intent 없음. ')
  note+='태그 없는 DeviceCMYK / DeviceRGB / DeviceGray 기본값: '+default_names['CMYK']+' / '+default_names['RGB']+' / '+default_names['Gray']+'. sRGB 직접 변환.'
  if cmyk_default_normalized:note+=' 표준 프루프에서는 색 특성이 같은 DeviceCMYK 기본 ICC를 선택한 프루프 ICC로 통일하여 CMYK 채널을 보존합니다. 사진 경로와 객체별 ICC는 변경하지 않았습니다.'
- info={'source':pdf.name,'source_sha256':before,'profile':profile.name,'profile_description':ImageCms.getProfileDescription(p).strip(),'profile_sha256':digest(profile),'source_profile_note':note,'source_profile_description':description,'source_profile_assumed':embedded is None and not object_profiles,'source_object_icc_profiles':object_profiles,'source_default_profiles':default_names,'source_icc_sha256':digest(embedded) if embedded else None,'dpi':dpi,'pages':pages,'engine':'Ghostscript 9.50 bundled DLL in isolated process' if len(command)>1 else command[0],'relative':'source -> FOGRA relative colorimetric + BPC; FOGRA -> sRGB relative colorimetric, BPC off to retain simulated ink black','paper':'source -> FOGRA relative + BPC; FOGRA -> sRGB absolute colorimetric, BPC off','source_rendering':'direct source -> sRGB, relative colorimetric + BPC','overprint':'Standard CMYK proof simulates overprint. Direct RGB source does not reproduce physical overprint; inspect complex spots/transparency in printer RIP.','files':records,'input_unchanged':True,'pipeline':'source_srgb_photo_v11','warnings':warnings}
+ info={'source':pdf.name,'source_sha256':before,'profile':profile.name,'profile_description':ImageCms.getProfileDescription(p).strip(),'profile_sha256':digest(profile),'source_profile_note':note,'source_profile_description':description,'source_profile_assumed':embedded is None and not object_profiles,'source_object_icc_profiles':object_profiles,'source_discovered_object_icc_profiles':discovered_profiles,'source_object_icc_usage_scope':'Profiles referenced by parsed content color operators and invoked images/forms/shadings/patterns; not proof of visible pixels or printer processing','source_object_icc_usage_complete':not usage_warnings,'source_default_profiles':default_names,'source_icc_sha256':digest(embedded) if embedded else None,'dpi':dpi,'pages':pages,'engine':'Ghostscript 9.50 bundled DLL in isolated process' if len(command)>1 else command[0],'relative':'source -> FOGRA relative colorimetric + BPC; FOGRA -> sRGB relative colorimetric, BPC off to retain simulated ink black','paper':'source -> FOGRA relative + BPC; FOGRA -> sRGB absolute colorimetric, BPC off','source_rendering':'direct source -> sRGB, relative colorimetric + BPC','overprint':'Standard CMYK proof simulates overprint. Direct RGB source does not reproduce physical overprint; inspect complex spots/transparency in printer RIP.','files':records,'input_unchanged':True,'pipeline':'source_srgb_photo_v11','warnings':warnings}
  info['cmyk_preservation']={'device_cmyk_default_normalized':cmyk_default_normalized,'scope':'standard proof DeviceCMYK default only; source/photo rendering and explicit object ICC unchanged','standard_default_cmyk_sha256':digest(proof_defaults['CMYK']),'pdf_rewritten':False,'object_profiles_rewritten':False}
  info['render_revision']='11.2'
  (out/'preview_info.json').write_text(json.dumps(info,ensure_ascii=False,indent=2),encoding='utf8');build_result_view(out,info)

@@ -1,0 +1,71 @@
+name: HARDYS V11.2 eight-finding candidate verification
+on:
+  push:
+    branches: [fix/v11.2-eight-regressions-20261130]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download and verify baseline V11.2
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads | Out-Null
+          gh release download v11.2 --repo wodnd323-oss/PRINT-SIMULATOR --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir downloads
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline download failed' }
+          $zip = 'downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Baseline hash mismatch' }
+          Expand-Archive $zip downloads/base
+          Move-Item downloads/base/HARDYS_PrintSimulator_v11_2 reaudit_v11_2_20261123/released_app
+      - name: Reproduce all eight findings on unchanged V11.2
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe reaudit_v11_2_20261123/windows_checks/run_focused_audit.py
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline audit did not complete' }
+          New-Item -ItemType Directory -Force evidence/before | Out-Null
+          Copy-Item reaudit_v11_2_20261123/windows_checks/results evidence/before/windows -Recurse
+          Copy-Item reaudit_v11_2_20261123/ui_contracts/ui_state_results.json evidence/before/
+          Copy-Item reaudit_v11_2_20261123/inverse_geometry/*.json evidence/before/
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe verification/v11_2_followup/assert_baseline.py
+          if ($LASTEXITCODE -ne 0) { throw 'Expected baseline findings were not reproduced' }
+      - name: Build candidate ZIP and verify patch equivalence and user data preservation
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
+          Move-Item reaudit_v11_2_20261123/released_app downloads/baseline_app
+          Expand-Archive candidate/HARDYS_PrintSimulator_v11_2_Followup_20261130_Full_Install.zip downloads/candidate
+          Move-Item downloads/candidate/HARDYS_PrintSimulator_v11_2_Followup reaudit_v11_2_20261123/released_app
+      - name: Test the extracted candidate using its bundled Windows Python and Ghostscript
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe verification/v11_2_followup/verify_candidate.py --audit reaudit_v11_2_20261123 --out evidence/after
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate regression gate failed' }
+      - name: Preserve archives and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardys-followup-${{ github.run_id }}-${{ github.run_attempt }}
+          compression-level: 0
+          retention-days: 90
+          path: |
+            candidate/
+            evidence/
+            verification/v11_2_followup/ui_state_results.json
+            reaudit_v11_2_20261123/inverse_geometry/*.json
+            reaudit_v11_2_20261123/inverse_geometry/*.png

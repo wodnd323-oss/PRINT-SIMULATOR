@@ -172,9 +172,16 @@ def load_source(filename):
             # PNG3 11.3.1: test the full native sample before reducing depth.
             alpha=Image.fromarray(np.where(np.asarray(im)==metadata['transparency'],0,255).astype(np.uint8))
         elif im.mode in ('RGBA','LA','PA') or 'transparency' in im.info:alpha=im.convert('RGBA').getchannel('A')
-        if im.mode.startswith('I;16') or im.mode=='I':
-            im=Image.fromarray(np.rint(np.clip(np.asarray(im,dtype=float),0,65535)/257).astype(np.uint8))
-        im=converted if converted is not None else im.convert('L') if space=='GRAY' else im.convert('RGBA').convert('RGB')
+        native_gray16=(im.mode.startswith('I;16') or im.mode=='I') and space=='GRAY' and converted is None
+        if native_gray16:
+            # LCMS receives original 16-bit samples; quantize only its output.
+            im=Image.fromarray(np.asarray(im,dtype=np.uint16))
+            warnings.append('16비트 회색 원본을 내장 ICC로 직접 변환합니다. 화면·예측 출력은 8비트 RGB이므로 최종 양자화 손실은 남습니다.')
+        else:
+            if im.mode.startswith('I;16') or im.mode=='I':
+                if converted is None:warnings.append('회색 16비트 입력에 RGB 프로파일/가정을 적용하는 경로는 8비트 정규화를 사용합니다. 원본 정밀도를 모두 보존하지 않습니다.')
+                im=Image.fromarray(np.rint(np.clip(np.asarray(im,dtype=float),0,65535)/257).astype(np.uint8))
+            im=converted if converted is not None else im.convert('L') if space=='GRAY' else im.convert('RGBA').convert('RGB')
         if alpha is not None and alpha.getextrema()!=(255,255):
             # Explicit display-referred, encoded-sRGB white composite (not linear-light).
             im=ImageCms.profileToProfile(im,source,srgb_profile(),outputMode='RGB',renderingIntent=1,flags=BPC)
