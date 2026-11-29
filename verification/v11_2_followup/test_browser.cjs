@@ -25,6 +25,18 @@ async function main(){
  assert.deepEqual(await page.evaluate(()=>state.inverse.target_rgb),[210,220,230]);
  report.passed.push('UI-04 real canvas clicks and delayed inverse response');
  await page.screenshot({path:path.join(out,'latest-target.png'),fullPage:true});await page.unroute('**/api/inverse');
+ // Delay a real canvas sample, then type a different target before the sample returns.
+ let pickSeen=false,releaseSample,completedSample;
+ const sampleGate=new Promise(r=>releaseSample=r),sampleDone=new Promise(r=>completedSample=r);
+ await page.route('**/api/pick',async route=>{const response=await route.fetch();pickSeen=true;await sampleGate;await route.fulfill({response});completedSample();});
+ await page.locator('#targetImageCanvas').click({position:{x:10,y:20}});
+ for(let n=0;n<100&&!pickSeen;n++)await delay(20);assert(pickSeen);
+ await page.locator('#inverseHex').fill('#ABCDEF');
+ await page.waitForFunction(()=>state.inverse?.target_rgb.join(',')==='171,205,239');
+ releaseSample();await sampleDone;
+ await page.waitForFunction(()=>state.inverse?.target_rgb.join(',')==='171,205,239');
+ assert.equal(await page.locator('#inverseHex').inputValue(),'#ABCDEF');
+ await page.unroute('**/api/pick');report.passed.push('Typed target supersedes a delayed real canvas sample');
  await page.locator('#closeInverse').click();
  // A pending color pick must not cross source navigation.
  await page.locator('#rgbInput').setInputFiles(fixture);await page.waitForFunction(()=>!state.busy&&state.current?.kind==='rgb');

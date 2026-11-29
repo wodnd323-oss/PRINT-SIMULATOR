@@ -103,6 +103,55 @@ async function main(){
     const req=h.requests.filter(x=>x.route==='/api/calibration').at(-1);assert.equal(req.payload.anchors.length,128);req.resolve({calibration:clone(req.payload)});assert.equal(await retry,true);
     record('UI-03_existing_point_can_save',h.state.calibration.anchors[0].enabled===false);
   }
+  // A direct HEX edit takes priority even while the canvas sample is still in flight.
+  {
+    const h=harness();h.g.asset='assets/target.png';h.g.image={naturalWidth:200,naturalHeight:100};
+    h.$('targetImageTool').value='color';
+    const pick=h.$('targetImageCanvas').onpointerdown({clientX:10,clientY:10}),old=h.requests.at(-1);
+    h.$('inverseHex').value='#D2DCE6';h.$('inverseHex').oninput();
+    h.requests.at(-1).resolve({job:'typed'});await tick();
+    h.jobs.find(j=>j.job==='typed').resolve(inverseResult([210,220,230]));await tick();
+    old.resolve({rgb:[10,20,30],xy:[10,10]});await tick();
+    record('Mixed canvas and HEX use the last user action',h.$('inverseHex').value==='#D2DCE6'&&h.requests.filter(r=>r.route==='/api/inverse').length===1&&!!h.state.inverse);
+    await pick;
+  }
+  {
+    const h=harness(),photo=h.$('photoInput');
+    const upload=name=>photo.onchange({target:{files:[{name:name+'.png',type:'image/png'}]}});
+    const first=upload('first'),last=upload('last');
+    const response=name=>({photo:'assets/'+name+'.png',name,info:{source_profile:'sRGB'}});
+    h.requests[1].resolve(response('last'));await last;
+    record('Busy remains active while the older upload is pending',h.state.busy);
+    h.requests[0].resolve(response('first'));await first;
+    record('Last selected reference photo survives reverse completion',h.state.photo==='assets/last.png'&&!h.state.busy);
+  }
+  {
+    const h=harness();await h.ctx.selectCase('A');h.setAutoPreview(false);
+    h.state.current.pages.push({source:'assets/second.png',relative:'assets/proof.png',TAC300:'assets/ink.png'});
+    const second=h.$('pageSelect').onchange({target:{value:'1'}});
+    await h.$('savePng').onclick();
+    record('Pending page preview cannot export the previous page',h.downloads.length===0&&h.state.preview===null&&h.$('afterImage').hidden);
+    h.requests.at(-1).resolve({job:'page2'});await tick();h.jobs.find(j=>j.job==='page2').resolve(h.preview('assets/second.png'));
+    await second;await h.$('savePng').onclick();
+    record('Page export resumes on its own preview',h.downloads.length===1&&h.fetches.at(-1).includes('second'));
+  }
+  {
+    const h=harness();h.ctx.paintAnchors();
+    const save=h.ctx.saveCalibration(),inverse=h.ctx.runInverse();await tick();
+    record('Inverse waits for pending server calibration',!h.requests.some(r=>r.route==='/api/inverse'));
+    const req=h.requests.find(r=>r.route==='/api/calibration');req.resolve({calibration:req.payload});await save;await tick();
+    h.requests.find(r=>r.route==='/api/inverse').resolve({job:'confirmed'});await tick();
+    h.jobs.find(j=>j.job==='confirmed').resolve(inverseResult());await inverse;
+    record('Inverse completes after server calibration confirmation',!!h.state.inverse);
+  }
+  {
+    const h=harness(),canvas=h.$('targetImageCanvas');
+    h.g.image={naturalWidth:4000,naturalHeight:2};h.ctx.paintTargetImage();
+    record('Extreme aspect target retains a clickable canvas',canvas.width>0&&canvas.height>0);
+    h.$('targetImageTool').value='rect';canvas.rect={left:0,top:0,width:740,height:1};
+    await canvas.onpointerdown({clientX:0,clientY:0,pointerId:1});canvas.onpointermove({clientX:740,clientY:1});canvas.onpointerup();
+    record('Drag across the full image includes the final pixel',JSON.stringify(h.g.rect)==='[0,0,4000,2]');
+  }
   report.completed=true;
 }
 main().catch(e=>{report.completed=false;report.failure=e.stack;process.exitCode=1;}).finally(()=>{fs.writeFileSync(path.join(OUT,'ui_state_results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));});
