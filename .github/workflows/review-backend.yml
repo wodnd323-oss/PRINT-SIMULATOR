@@ -1,0 +1,34 @@
+name: Isolated R2 backend verification
+on:
+  push:
+    branches: [review/backend-20261130]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0693e997ca4678d30e6ba1d08691c7a28e9463f
+          persist-credentials: false
+      - name: Build the pinned candidate and run all nine backend checks
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONIOENCODING: utf-8
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download v11.2 --repo wodnd323-oss/PRINT-SIMULATOR --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline download failed' }
+          $zip = 'HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Baseline digest mismatch' }
+          Expand-Archive $zip base
+          & base/HARDYS_PrintSimulator_v11_2/runtime/python/python.exe packaging/build_followup.py --base $zip --out candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to build candidate' }
+          Expand-Archive candidate/HARDYS_PrintSimulator_v11_2_Followup_20261130_R2_Full_Install.zip extracted
+          $app = (Resolve-Path extracted/HARDYS_PrintSimulator_v11_2_Followup_R2).Path
+          & "$app/runtime/python/python.exe" verification/v11_2_followup/test_backend_review.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Backend regression' }
