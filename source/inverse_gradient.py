@@ -303,12 +303,9 @@ def inverse_gradient(filename,payload,document):
     ph,pw=target_preview.height,target_preview.width
     yy,xx=np.meshgrid(np.linspace(0,1,ph),np.linspace(0,1,pw),indexing='ij')
     t=(xx*axis[0]+yy*axis[1]-np.minimum(axis,0).sum())/np.abs(axis).sum()
-    # Decode the target Lab palette once. Keep every stored pixel in its original
-    # order when reducing errors, even if both variants use the same target.
-    target_pixels = np.asarray(target_preview).reshape(-1, 3)
-    _, target_first, target_index = np.unique(_rgb_codes(target_pixels), return_index=True, return_inverse=True)
-    target_palette_lab = rgb_to_lab(target_pixels[target_first])
-    target_index = target_index.reshape(-1)
+    # Preserve the full H×W×3 matrix shape used by the reference implementation
+    # for Lab distances; reuse this identical target if both variants are saved.
+    preview_target_lab = rgb_to_lab(np.asarray(target_preview))
     def previews(record,name):
         input_pixels=np.clip(np.rint(_curve([s['input_rgb'] for s in record['stops']],t.reshape(-1))),0,255).astype(np.uint8).reshape(ph,pw,3)
         # Forward each distinct stored RGB code once. A full preview can have
@@ -319,13 +316,7 @@ def inverse_gradient(filename,payload,document):
         actual_max=int(actual_ink.sum(axis=1).max())
         if actual_max>limit:raise ValueError('저장 이미지의 잉크량 검증에 실패했습니다. 결과를 사용하지 마세요.')
         output_pixels=predicted[lookup.reshape(-1)].astype(np.uint8).reshape(ph,pw,3)
-        palette_lab = rgb_to_lab(predicted)
-        error_indices = lookup.reshape(-1)
-        errors = np.empty(len(error_indices), dtype=np.float64)
-        for start in range(0, len(errors), 8192):
-            end = start + 8192
-            errors[start:end] = np.linalg.norm(
-                palette_lab[error_indices[start:end]] - target_palette_lab[target_index[start:end]], axis=1)
+        errors=np.linalg.norm(rgb_to_lab(output_pixels)-preview_target_lab,axis=-1)
         record['saved_png_max_ink_percent']=float(actual_max*100/255)
         record['saved_png_mean_delta_e76']=float(errors.mean())
         record['saved_png_max_delta_e76']=float(errors.max())

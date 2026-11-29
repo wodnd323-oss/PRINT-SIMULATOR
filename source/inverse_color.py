@@ -60,19 +60,14 @@ def _search(points,forward,target_lab,extra=(),project=None,coarse_tables=None):
         if project is not None:p=project(p)
         keys,p=_packed_points(p)
         previous = coarse_tables.get(dimensions) if first_pass and coarse_tables is not None else None
-        if previous is None:
+        # Keep the original forward batch shape and order, including extra
+        # seed rows. BLAS may dispatch a singleton differently than a matrix.
+        if previous is not None and np.array_equal(previous[0], keys):
+            _, lab, valid = previous
+        else:
             lab,valid=forward_lab(p)
             if first_pass and coarse_tables is not None:
                 coarse_tables[dimensions]=keys,lab,valid
-        else:
-            # Targets in a gradient share the exact same predictor and TAC.
-            # Only additional seeds can be absent from the first coarse grid.
-            old_keys,old_lab,old_valid=previous
-            idx = np.minimum(old_keys.searchsorted(keys), len(old_keys)-1)
-            miss = old_keys[idx] != keys
-            lab,valid = old_lab[idx],old_valid[idx]
-            if miss.any():
-                lab[miss],valid[miss]=forward_lab(p[miss])
         score=np.linalg.norm(lab-target_lab,axis=1)
         return p,np.where(valid,score,np.inf)
     p,score=evaluate(points,first_pass=True);best=p[np.argsort(score,kind='stable')[:16]]
