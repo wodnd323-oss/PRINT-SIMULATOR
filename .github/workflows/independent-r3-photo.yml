@@ -1,0 +1,45 @@
+name: Independent R3 image proof comparison
+on:
+  push:
+    branches: [review/r3-photo]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  proof:
+    runs-on: windows-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reconstruct the verified R2 and exercise both proof implementations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONIOENCODING: utf-8
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force inputs | Out-Null
+          gh release download v11.2 --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir inputs
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline download failed' }
+          gh run download 46301626536 --name hardys-r2-update-46301626536-1 --dir inputs/r2
+          if ($LASTEXITCODE -ne 0) { throw 'R2 patch download failed' }
+          $full='inputs/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          $update=(Get-ChildItem inputs/r2 -Recurse -Filter '*_Update.zip').FullName
+          if ((Get-FileHash $full).Hash -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Bad base SHA256' }
+          if ((Get-FileHash $update).Hash -ne '0ea0ff464d52a33af7b363e272283f7cbe6439408bc00f6fd9b19cc5fa386e7b') { throw 'Bad R2 SHA256' }
+          Expand-Archive $full inputs/base
+          Expand-Archive $update inputs/update
+          $old=(Resolve-Path inputs/base/HARDYS_PrintSimulator_v11_2).Path
+          Copy-Item 'inputs/update/UPDATE_FILES/*' $old -Recurse -Force
+          Copy-Item $old inputs/new -Recurse
+          $new=(Resolve-Path inputs/new).Path
+          Copy-Item source/proof_rgb_image.py "$new/proof_rgb_image.py" -Force
+          & "$new/runtime/python/python.exe" verification/v11_2_followup/test_r3_photo.py --app $new --before $old --out evidence/image_proof.json
+          if ($LASTEXITCODE -ne 0) { throw 'Image proof comparison failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-proof-equivalence-and-cost
+          path: evidence/

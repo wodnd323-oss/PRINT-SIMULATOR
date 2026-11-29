@@ -1,5 +1,6 @@
 """ICC-aware PNG/JPEG import, print preview, and RGB gamut warning."""
 import io,json,pathlib,shutil,sys,struct,tempfile,zlib
+from contextlib import closing
 import numpy as np
 from PIL import Image,ImageCms,ImageOps,UnidentifiedImageError
 from startup_state import REVISION
@@ -306,7 +307,7 @@ def proof_image(filename,out=None):
     same_cmyk=im.mode=='CMYK' and same_cmyk_characterization(source,target)
     flags=ImageCms.Flags.SOFTPROOFING|ImageCms.Flags.BLACKPOINTCOMPENSATION
     output_icc=srgb.tobytes()
-    with ImageCms.profileToProfile(im,source,srgb,outputMode='RGB',renderingIntent=1,flags=BPC) as reference:
+    with closing(ImageCms.profileToProfile(im,source,srgb,outputMode='RGB',renderingIntent=1,flags=BPC)) as reference:
         reference.save(d/'RGB_reference.png',icc_profile=output_icc)
     gamut_applicable=im.mode!='CMYK'
     if same_cmyk:
@@ -318,7 +319,7 @@ def proof_image(filename,out=None):
     proof_path=d/'RGB_softproof.png'
     warning_path=d/'RGB_gamut_warning.png'
     alarm_count=0
-    with ImageCms.applyTransform(im,transform) as normal:
+    with closing(ImageCms.applyTransform(im,transform)) as normal:
         normal.save(proof_path,icc_profile=output_icc)
         if gamut_applicable:
             alarm_transform=ImageCms.buildProofTransformFromOpenProfiles(
@@ -329,7 +330,7 @@ def proof_image(filename,out=None):
             rows=max(1,262144//im.width)
             for top in range(0,im.height,rows):
                 box=(0,top,im.width,min(im.height,top+rows))
-                with im.crop(box) as strip, ImageCms.applyTransform(strip,alarm_transform) as alarm, normal.crop(box) as reference_strip:
+                with closing(im.crop(box)) as strip, closing(ImageCms.applyTransform(strip,alarm_transform)) as alarm, closing(normal.crop(box)) as reference_strip:
                     mask=np.any(np.asarray(reference_strip)!=np.asarray(alarm),axis=2)
                 count=int(np.count_nonzero(mask))
                 if count:

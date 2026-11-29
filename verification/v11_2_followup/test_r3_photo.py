@@ -29,6 +29,7 @@ def make_fixtures(app, folder):
     image.save(folder/'large_rgb.png')
     image.convert('CMYK').save(folder/'large_cmyk.jpg',quality=91,
         icc_profile=(app/'icc/CoatedFOGRA39.icc').read_bytes())
+    image.crop((0,0,513,601)).save(folder/'rgb_transparent_color.png',transparency=(0,0,0))
     small=image.crop((0,0,471,329)).convert('RGBA')
     small.putalpha(Image.fromarray(pixels[:329,:471,2]))
     small.save(folder/'alpha.png')
