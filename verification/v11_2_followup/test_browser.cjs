@@ -19,21 +19,34 @@ async function main(){
  await page.locator('#targetImageCanvas').click({position:{x:10,y:20}});
  for(let n=0;n<100&&calls<1;n++)await delay(20);assert.equal(calls,1);
  await page.locator('#targetImageCanvas').click({position:{x:150,y:20}});
+ await page.waitForFunction(()=>$('inverseHex').value.toLowerCase()==='#d2dce6');
+ assert.equal(calls,1);release();
  await page.waitForFunction(()=>state.inverse&&state.inverse.target_rgb.join(',')==='210,220,230');
- release();await delay(800);
+ assert.equal(calls,2);
  assert.equal(await page.locator('#inverseHex').inputValue(),'#d2dce6');
  assert.deepEqual(await page.evaluate(()=>state.inverse.target_rgb),[210,220,230]);
  report.passed.push('UI-04 real canvas clicks and delayed inverse response');
  await page.screenshot({path:path.join(out,'latest-target.png'),fullPage:true});await page.unroute('**/api/inverse');
+ // Hold one Windows response while 19 more real HEX edits reach the same control.
+ let burstCalls=0,releaseBurst;
+ const burstGate=new Promise(r=>releaseBurst=r);
+ await page.route('**/api/inverse',async route=>{const n=++burstCalls;const result=await route.fetch();if(n===1)await burstGate;await route.fulfill({response:result});});
+ await page.locator('#inverseHex').fill('#000000');
+ for(let n=0;n<100&&!burstCalls;n++)await delay(20);assert.equal(burstCalls,1);
+ for(let n=1;n<20;n++)await page.locator('#inverseHex').fill('#0000'+n.toString(16).padStart(2,'0'));
+ assert.equal(burstCalls,1);releaseBurst();
+ await page.waitForFunction(()=>state.inverse?.target_rgb.join(',')==='0,0,19');assert.equal(burstCalls,2);
+ await page.unroute('**/api/inverse');report.passed.push('20 HEX edits issue exactly two Windows inverse jobs');
  // Delay a real canvas sample, then type a different target before the sample returns.
  let pickSeen=false,releaseSample,completedSample;
  const sampleGate=new Promise(r=>releaseSample=r),sampleDone=new Promise(r=>completedSample=r);
  await page.route('**/api/pick',async route=>{const response=await route.fetch();pickSeen=true;await sampleGate;await route.fulfill({response});completedSample();});
+ await page.evaluate(()=>{const el=$('targetImageCanvas'),pick=el.onpointerdown;el.onpointerdown=function(event){window.lastSample=pick.call(this,event);return window.lastSample;};});
  await page.locator('#targetImageCanvas').click({position:{x:10,y:20}});
  for(let n=0;n<100&&!pickSeen;n++)await delay(20);assert(pickSeen);
  await page.locator('#inverseHex').fill('#ABCDEF');
  await page.waitForFunction(()=>state.inverse?.target_rgb.join(',')==='171,205,239');
- releaseSample();await sampleDone;
+ releaseSample();await sampleDone;await page.evaluate(()=>window.lastSample);
  await page.waitForFunction(()=>state.inverse?.target_rgb.join(',')==='171,205,239');
  assert.equal(await page.locator('#inverseHex').inputValue(),'#ABCDEF');
  await page.unroute('**/api/pick');report.passed.push('Typed target supersedes a delayed real canvas sample');

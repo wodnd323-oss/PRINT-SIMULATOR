@@ -64,9 +64,10 @@ async function main(){
     const old=h.requests.find(x=>x.route==='/api/inverse');old.resolve({job:'old'});await tick();
     const second=canvas.onpointerdown({clientX:150,clientY:60});
     h.requests.filter(x=>x.route==='/api/pick').at(-1).resolve({rgb:[210,220,230],xy:[150,60]});await tick();
+    assert.equal(h.requests.filter(x=>x.route==='/api/inverse').length,1);
+    h.jobs.find(x=>x.job==='old').resolve(inverseResult([10,20,30]));await first;await tick();
     const latest=h.requests.filter(x=>x.route==='/api/inverse').at(-1);assert.notEqual(latest,old);
     latest.resolve({job:'new'});await tick();h.jobs.find(x=>x.job==='new').resolve(inverseResult([210,220,230]));await second;
-    h.jobs.find(x=>x.job==='old').resolve(inverseResult([10,20,30]));await first;
     record('UI-04_latest_inverse',h.$('inverseHex').value==='#d2dce6'&&JSON.stringify(h.state.inverse.target_rgb)==='[210,220,230]'&&!h.$('inverseResult').hidden);
   }
   {
@@ -151,6 +152,36 @@ async function main(){
     h.$('targetImageTool').value='rect';canvas.rect={left:0,top:0,width:740,height:1};
     await canvas.onpointerdown({clientX:0,clientY:0,pointerId:1});canvas.onpointermove({clientX:740,clientY:1});canvas.onpointerup();
     record('Drag across the full image includes the final pixel',JSON.stringify(h.g.rect)==='[0,0,4000,2]');
+  }
+  {
+    const h=harness(),pending=[];
+    for(let i=0;i<20;i++){
+      h.$('inverseHex').value='#0000'+i.toString(16).padStart(2,'0');
+      pending.push(h.ctx.runInverse());
+    }
+    const requests=()=>h.requests.filter(r=>r.route==='/api/inverse');
+    assert.equal(requests().length,1);
+    requests()[0].resolve({job:'first'});await tick();h.jobs.find(j=>j.job==='first').resolve(inverseResult([0,0,0]));await tick();
+    assert.equal(requests().length,2);assert.equal(requests()[1].payload.rgb[2],19);
+    requests()[1].resolve({job:'last'});await tick();h.jobs.find(j=>j.job==='last').resolve(inverseResult([0,0,19]));await Promise.all(pending);
+    record('20 rapid inverse inputs compute only first and last',requests().length===2&&h.state.inverse.target_rgb[2]===19);
+  }
+  {
+    const h=harness(),pending=[];h.g.asset='target';h.g.image={naturalWidth:200,naturalHeight:100};h.$('targetImageTool').value='color';
+    for(let i=0;i<20;i++)pending.push(h.$('targetImageCanvas').onpointerdown({clientX:i,clientY:10}));
+    const picks=()=>h.requests.filter(r=>r.route==='/api/pick');
+    assert.equal(picks().length,1);picks()[0].resolve({rgb:[0,0,0]});await tick();
+    assert.equal(picks().length,2);assert.equal(picks()[1].payload.x,19);picks()[1].resolve({rgb:[1,2,19]});await tick();
+    h.requests.find(r=>r.route==='/api/inverse').resolve({job:'pick'});await tick();h.jobs.find(j=>j.job==='pick').resolve(inverseResult([1,2,19]));await Promise.all(pending);
+    record('20 rapid canvas clicks require two samples and one inverse',picks().length===2&&h.requests.filter(r=>r.route==='/api/inverse').length===1&&h.state.inverse.target_rgb[2]===19);
+  }
+  {
+    const h=harness(),pending=[];h.setAutoPreview(false);
+    for(let i=0;i<20;i++){h.$('strength').value=String(i);pending.push(h.ctx.refreshPreview());}
+    const previews=()=>h.requests.filter(r=>r.route==='/api/preview');
+    assert.equal(previews().length,1);previews()[0].resolve({job:'initial'});await tick();h.jobs.find(j=>j.job==='initial').resolve(h.preview('initial',0));await tick();
+    assert.equal(previews().length,2);assert.equal(previews()[1].payload.strength,0.19);previews()[1].resolve({job:'latest'});await tick();h.jobs.find(j=>j.job==='latest').resolve(h.preview('latest',0.19));await Promise.all(pending);
+    record('20 rapid preview strengths compute only first and last',previews().length===2&&h.state.preview.statistics.strength===0.19&&!h.state.busy);
   }
   report.completed=true;
 }

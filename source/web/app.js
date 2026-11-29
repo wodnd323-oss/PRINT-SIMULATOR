@@ -46,6 +46,26 @@ async function waitJob(id){
     await new Promise(resolve=>setTimeout(resolve,600));
   }throw Error('변환 시간이 길어지고 있습니다. 파일을 다시 선택하기 전에 잠시 기다려 주세요.');
 }
+// The bundled server has a single image-processing worker. Keep only the newest
+// pending task while an older one still needs its server-side completion receipt.
+function latestJobRunner(){
+  let running=false,pending=null;
+  async function drain(){
+    running=true;
+    try{
+      while(pending){
+        const task=pending;pending=null;
+        try{task.resolve(await task.work());}catch(err){task.reject(err);}
+      }
+    }finally{running=false;}
+  }
+  return work=>new Promise((resolve,reject)=>{
+    if(pending)pending.resolve(null);
+    pending={work,resolve,reject};
+    if(!running)void drain();
+  });
+}
+const runPreviewJob=latestJobRunner(),runInverseJob=latestJobRunner(),runCanvasSample=latestJobRunner();
 function currentPage(){return state.current.pages[state.page];}
 function cmykImage(item=state.current){return item?.gamut_info?.working_mode==='CMYK';}
 function fillCases(){const select=$('caseSelect');select.replaceChildren();state.catalog.cases.forEach(c=>{const option=new Option(c.name,c.id);select.add(option);});if(state.current)select.value=state.current.id;}
@@ -70,7 +90,11 @@ async function refreshPreview(){
   $('afterImage').hidden=true;
   ['nearStat','transitionStat','unknownStat'].forEach(id=>$(id).textContent='—');
   const finish=beginBusy('사진 차이 반영 중…');error('');
-  try{const j=await request('/api/preview',{payload:{asset:currentPage().source,strength:Number($('strength').value)/100}});const result=await waitJob(j.job);if(sequence!==state.sequence)return;state.preview=result;paintView();$('afterImage').hidden=false;status('비교 준비 완료');}
+  const payload={asset:currentPage().source,strength:Number($('strength').value)/100};
+  try{const result=await runPreviewJob(async()=>{
+    if(sequence!==state.sequence)return null;
+    const j=await request('/api/preview',{payload});return waitJob(j.job);
+  });if(sequence!==state.sequence||!result)return;state.preview=result;paintView();$('afterImage').hidden=false;status('비교 준비 완료');}
   catch(e){if(sequence!==state.sequence)return;state.preview=null;error(e.message);status('처리 확인 필요');}
   finally{finish();}
 }
@@ -237,10 +261,14 @@ async function runInverse(){
     const value=$('inverseHex').value.trim();if(!/^#[0-9a-f]{6}$/i.test(value))throw Error('목표색을 #D80202 형식으로 입력해 주세요.');
     $('inversePicker').value=value;$('inverseError').textContent='목표색에 가까운 입력색을 계산하고 있습니다…';$('inverseResult').hidden=true;
     const rgb=[1,3,5].map(n=>parseInt(value.slice(n,n+2),16));
-    if(state.pendingCalibration)await state.calibrationQueue;
-    if(sequence!==state.inverseSequence)return;
-    const j=await request('/api/inverse',{payload:{rgb,model_mode:$('inverseMode').value,strength:Number($('strength').value)/100,tac:Number($('inverseTac').value)}});
-    const r=await waitJob(j.job);if(sequence!==state.inverseSequence)return;state.inverse=r;const c=r.cmyk_result,g=r.rgb_result;
+    const payload={rgb,model_mode:$('inverseMode').value,strength:Number($('strength').value)/100,tac:Number($('inverseTac').value)};
+    const r=await runInverseJob(async()=>{
+      if(state.pendingCalibration)await state.calibrationQueue;
+      if(sequence!==state.inverseSequence)return null;
+      const j=await request('/api/inverse',{payload});return waitJob(j.job);
+    });
+    if(sequence!==state.inverseSequence||!r)return;
+    state.inverse=r;const c=r.cmyk_result,g=r.rgb_result;
     const messages={close:'계산상 목표색에 가까운 CMYK 후보를 찾았습니다.',approximate:'근사 재현 후보입니다. 목표색과 예상색의 차이를 확인하세요.',gamut_warning:'목표색에 FOGRA39 색역 경고가 있습니다. 아래의 가까운 예상색을 확인하세요.',difficult:'현재 조건에서 목표색과 가까운 4도 후보를 찾지 못했습니다. 아래는 검색에서 찾은 가장 가까운 후보입니다.'};
     $('inverseAssessment').textContent=messages[r.assessment];$('inverseAssessment').dataset.state=r.assessment;
     [['Target',r.target_rgb],['Cmyk',c.predicted_rgb],['Rgb',g.predicted_rgb]].forEach(([id,color])=>{$('inverse'+id+'Swatch').style.background=hex(color);$('inverse'+id+'Value').textContent=hex(color).toUpperCase();});

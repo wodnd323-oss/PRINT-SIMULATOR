@@ -152,8 +152,8 @@ function bindGradient(){
       const sequence=state.inverseSequence,asset=gradientState.asset;
       const current=()=>sequence===state.inverseSequence&&asset===gradientState.asset&&$('targetImageTool').value==='color';
       try{
-        const r=await request('/api/pick',{payload:{asset,x:Math.floor(p[0]),y:Math.floor(p[1])}});
-        if(!current())return;
+        const r=await runCanvasSample(()=>current()?request('/api/pick',{payload:{asset,x:Math.floor(p[0]),y:Math.floor(p[1])}}):null);
+        if(!current()||!r)return;
         $('inverseHex').value=hex(r.rgb);$('inversePicker').value=hex(r.rgb);
         gradientMessage('목표 단색 '+hex(r.rgb).toUpperCase()+'를 선택했습니다.');await runInverse();
       }catch(err){if(current())gradientMessage(err.message);}
