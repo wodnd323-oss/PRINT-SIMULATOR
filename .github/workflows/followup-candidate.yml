@@ -56,6 +56,18 @@ jobs:
         run: |
           & reaudit_v11_2_20261123/released_app/runtime/python/python.exe verification/v11_2_followup/verify_candidate.py --audit reaudit_v11_2_20261123 --out evidence/after
           if ($LASTEXITCODE -ne 0) { throw 'Candidate regression gate failed' }
+      - name: Install Chromium for actual UI interactions
+        shell: pwsh
+        run: |
+          npm install --prefix verification/v11_2_followup --no-save playwright@1.58.2
+          if ($LASTEXITCODE -ne 0) { throw 'Playwright install failed' }
+          & verification/v11_2_followup/node_modules/.bin/playwright.cmd install chromium
+          if ($LASTEXITCODE -ne 0) { throw 'Chromium install failed' }
+      - name: Exercise real browser and bundled Windows server
+        shell: pwsh
+        run: |
+          node verification/v11_2_followup/test_browser.cjs reaudit_v11_2_20261123/released_app evidence/browser
+          if ($LASTEXITCODE -ne 0) { throw 'Browser regression gate failed' }
       - name: Preserve archives and evidence
         if: always()
         uses: actions/upload-artifact@v4

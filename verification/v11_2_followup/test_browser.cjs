@@ -1,0 +1,66 @@
+const {chromium}=require('playwright');
+const fs=require('fs'),path=require('path'),assert=require('assert/strict'),cp=require('child_process');
+const app=path.resolve(process.argv[2]),out=path.resolve(process.argv[3]);fs.mkdirSync(out,{recursive:true});
+const python=path.join(app,'runtime/python/python.exe'),fixture=path.join(out,'target.png');
+cp.execFileSync(python,['-c', "from PIL import Image; import sys; im=Image.new('RGB',(200,100),(10,20,30));im.paste((210,220,230),(100,0,200,100));im.save(sys.argv[1])",fixture]);
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+const server=cp.spawn(python,[path.join(app,'server.py'),'--no-open','--port','0'],{cwd:app,env:{...process.env,PYTHONDONTWRITEBYTECODE:'1'}});
+let logs='';server.stdout.on('data',b=>logs+=b);server.stderr.on('data',b=>logs+=b);
+let browser,report={passed:[],all_pass:false};
+async function main(){
+ let url;for(let n=0;n<120;n++){const m=logs.match(/LOCAL_URL (http:\/\/[^\s]+)/);if(m){url=m[1];break;}if(server.exitCode!==null)throw Error(logs);await delay(250);}
+ assert(url,'Server startup');
+ browser=await chromium.launch({headless:true});const page=await browser.newPage({viewport:{width:1500,height:1000}});
+ await page.goto(url);await page.waitForFunction(()=>state.preview&&!state.busy);
+ await page.locator('#inverseDialogBtn').click();await page.locator('#targetImageInput').setInputFiles(fixture);
+ await page.waitForFunction(()=>gradientState.image&&!gradientState.uploading);await page.locator('#targetImageTool').selectOption('color');
+ let calls=0,release;const gate=new Promise(r=>release=r);
+ await page.route('**/api/inverse',async route=>{const number=++calls;const response=await route.fetch();if(number===1)await gate;await route.fulfill({response});});
+ await page.locator('#targetImageCanvas').click({position:{x:10,y:20}});
+ for(let n=0;n<100&&calls<1;n++)await delay(20);assert.equal(calls,1);
+ await page.locator('#targetImageCanvas').click({position:{x:150,y:20}});
+ await page.waitForFunction(()=>state.inverse&&state.inverse.target_rgb.join(',')==='210,220,230');
+ release();await delay(800);
+ assert.equal(await page.locator('#inverseHex').inputValue(),'#d2dce6');
+ assert.deepEqual(await page.evaluate(()=>state.inverse.target_rgb),[210,220,230]);
+ report.passed.push('UI-04 real canvas clicks and delayed inverse response');
+ await page.screenshot({path:path.join(out,'latest-target.png'),fullPage:true});await page.unroute('**/api/inverse');
+ await page.locator('#closeInverse').click();
+ // A pending color pick must not cross source navigation.
+ await page.locator('#rgbInput').setInputFiles(fixture);await page.waitForFunction(()=>!state.busy&&state.current?.kind==='rgb');
+ await page.locator('#calibrationPanel > summary').click();await page.locator('#pickMode').check();
+ let oldPick,releasePick;const pickGate=new Promise(r=>releasePick=r);
+ await page.route('**/api/pick',async route=>{oldPick=true;const response=await route.fetch();await pickGate;await route.fulfill({response});});
+ await page.locator('#beforeImage').click({position:{x:20,y:20}});
+ for(let n=0;n<100&&!oldPick;n++)await delay(20);assert(oldPick);
+ const other=await page.evaluate(()=>state.catalog.cases.find(c=>c.id!==state.current.id).id);
+ await page.locator('#caseSelect').selectOption(other);releasePick();
+ await page.waitForFunction(()=>!state.busy);await delay(300);
+ assert.equal(await page.evaluate(()=>state.sourcePick),null);
+ report.passed.push('UI-01 real source switch discards old pick');await page.unroute('**/api/pick');
+ // Sequential network writer persists latest choices, including after reload.
+ let saves=0,releaseSave;const saveGate=new Promise(r=>releaseSave=r);
+ await page.route('**/api/calibration',async route=>{const n=++saves;const response=await route.fetch();if(n===1)await saveGate;await route.fulfill({response});});
+ const boxes=page.locator('#anchorRows input[type=checkbox]');
+ await boxes.nth(0).uncheck();await boxes.nth(1).uncheck();await delay(100);assert.equal(saves,1);releaseSave();
+ await page.waitForFunction(()=>!state.busy&&state.calibration.anchors.slice(0,2).every(a=>a.enabled===false));
+ for(let n=0;n<100&&saves<2;n++)await delay(20);assert.equal(saves,2);
+ await page.evaluate(()=>state.calibrationQueue);await page.reload();await page.waitForFunction(()=>state.preview&&!state.busy);
+ assert.deepEqual(await page.evaluate(()=>state.calibration.anchors.slice(0,2).map(a=>a.enabled)),[false,false]);
+ await page.locator('#calibrationPanel > summary').click();report.passed.push('UI-02 real server and reload preserve last toggles');await page.unroute('**/api/calibration');
+ // Real 129-point HTTP rejection rolls client back; an existing point remains editable.
+ await page.evaluate(async()=>{
+  const anchor=state.calibration.anchors[0];state.calibration.anchors=Array.from({length:128},(_,i)=>({...anchor,id:'browser_'+i,enabled:true}));
+  if(!await saveCalibration())throw Error('128 save failed');
+  state.calibration.anchors.push({...anchor,id:'overflow'});
+  if(await saveCalibration())throw Error('129 unexpectedly accepted');
+ });
+ assert.equal(await page.evaluate(()=>state.calibration.anchors.length),128);
+ await page.locator('#anchorRows input[type=checkbox]').nth(0).uncheck();await page.evaluate(()=>state.calibrationQueue);
+ const persisted=await page.evaluate(()=>request('/api/model'));assert.equal(persisted.anchors.length,128);assert.equal(persisted.anchors[0].enabled,false);
+ await page.reload();await page.waitForFunction(()=>state.preview&&!state.busy);assert.equal(await page.evaluate(()=>state.calibration.anchors.length),128);
+ report.passed.push('UI-03 server rejection rollback, edit and reload');
+ await page.screenshot({path:path.join(out,'calibration-after-rejection.png'),fullPage:true});
+ report.all_pass=true;
+}
+main().catch(e=>{report.error=e.stack;process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();server.kill();fs.writeFileSync(path.join(out,'browser.json'),JSON.stringify(report,null,2));fs.writeFileSync(path.join(out,'server.log'),logs);console.log(JSON.stringify(report));});
