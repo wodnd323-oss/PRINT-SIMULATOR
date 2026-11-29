@@ -13,6 +13,7 @@ jobs:
         with:
           ref: d0693e997ca4678d30e6ba1d08691c7a28e9463f
           persist-credentials: false
+          fetch-depth: 0
       - name: Build the pinned candidate and run all nine backend checks
         shell: pwsh
         env:
