@@ -1,5 +1,6 @@
 """HARDYS local print/photo comparison app. Binds to loopback only."""
 import math,copy,io,shutil,tempfile
+from contextlib import closing
 import argparse,concurrent.futures,datetime,hashlib,http.server,json,mimetypes,os,pathlib,secrets,socket,sys,threading,time,traceback,urllib.parse,webbrowser
 from PIL import Image,ImageCms
 from pypdf import PdfReader
@@ -280,11 +281,11 @@ def reuse_range_png(source, destination, expected_digest):
     if source == destination:
         try:
             return file_digest(source) == expected_digest
-        except FileNotFoundError:
+        except OSError:
             return False
     try:
         previous = source.open('rb')
-    except FileNotFoundError:
+    except OSError:
         return False
     with previous:
         handle, name = tempfile.mkstemp(prefix='pending_', suffix='.png', dir=destination.parent)
@@ -339,15 +340,19 @@ def preview(payload):
         cached = None
     model = cached['model'] if cached is not None else PhotoModel(doc)
     image, _ = read_srgb(p)
-    with image:
-        with model.apply(image, strength) as adjusted:
-            publish_png(adjusted, matched)
+    with closing(image):
+        if strength == 0 or not model.anchors:
+            # PhotoModel.apply returns an exact copy in these two identity cases.
+            publish_png(image, matched)
+        else:
+            with closing(model.apply(image, strength)) as adjusted:
+                publish_png(adjusted, matched)
         if cached is not None and reuse_range_png(cached['path'], overlay, cached['digest']):
             digest = cached['digest']
             support = cached['support']
         else:
             from reference_support import reference_support
-            with model.support_overlay(image) as coverage:
+            with closing(model.support_overlay(image)) as coverage:
                 publish_png(coverage, overlay)
             digest = file_digest(overlay)
             image.thumbnail((650, 650))
