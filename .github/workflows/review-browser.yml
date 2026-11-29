@@ -1,0 +1,64 @@
+name: HARDYS R2 focused Windows Chromium
+on:
+  push:
+    branches: [review/ui-20261130]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d0693e997ca4678d30e6ba1d08691c7a28e9463f
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download and verify baseline V11.2
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads | Out-Null
+          gh release download v11.2 --repo wodnd323-oss/PRINT-SIMULATOR --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir downloads
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline download failed' }
+          $zip = 'downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Baseline hash mismatch' }
+          Expand-Archive $zip downloads/base
+          Move-Item downloads/base/HARDYS_PrintSimulator_v11_2 reaudit_v11_2_20261123/released_app
+      - name: Build candidate ZIP and verify patch equivalence and user data preservation
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
+          Move-Item reaudit_v11_2_20261123/released_app downloads/baseline_app
+          Expand-Archive candidate/HARDYS_PrintSimulator_v11_2_Followup_20261130_R2_Full_Install.zip downloads/candidate
+          Move-Item downloads/candidate/HARDYS_PrintSimulator_v11_2_Followup_R2 reaudit_v11_2_20261123/released_app
+      - name: Install Chromium for actual UI interactions
+        shell: pwsh
+        run: |
+          npm install --prefix verification/v11_2_followup --no-save playwright@1.58.2
+          if ($LASTEXITCODE -ne 0) { throw 'Playwright install failed' }
+          & verification/v11_2_followup/node_modules/.bin/playwright.cmd install chromium
+          if ($LASTEXITCODE -ne 0) { throw 'Chromium install failed' }
+      - name: Exercise real browser and bundled Windows server
+        shell: pwsh
+        run: |
+          node verification/v11_2_followup/test_browser.cjs reaudit_v11_2_20261123/released_app evidence/browser
+          if ($LASTEXITCODE -ne 0) { throw 'Browser regression gate failed' }
+      - name: Preserve browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: focused-browser-evidence
+          path: |
+            evidence/browser
+            candidate/BUILD_VERIFICATION.json

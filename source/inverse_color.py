@@ -1,10 +1,17 @@
 """Discrete inverse search through the existing FOGRA39 and photo model."""
-import hashlib,itertools,json,math,pathlib
+import hashlib,itertools,json,math
+from bisect import bisect_right
 import numpy as np
 from PIL import Image,ImageCms
-from color_model import PhotoModel,SRGB,rgb_to_lab
-from reference_support import reference_support
-BASE=pathlib.Path(__file__).resolve().parent
+from color_model import rgb_to_lab
+from reference_support import single_reference_fields
+
+# Index is the sum of four quantized ink codes. Compare in percent, exactly
+# as the rendered-pixel audit does, including requests one float below a boundary.
+INK_PERCENT_BY_CODE = tuple(code * 100 / 255 for code in range(4 * 255 + 1))
+
+def ink_code_limit(tac):
+    return bisect_right(INK_PERCENT_BY_CODE, tac) - 1
 
 def _image(points,mode):
     values=np.asarray(points,dtype=np.uint8).reshape(1,-1,len(mode))
@@ -37,19 +44,22 @@ def _search(points,forward,target_lab,extra=(),project=None):
     if not math.isfinite(float(score[index])):raise ValueError('현재 잉크량 제한 안에서 후보를 찾지 못했습니다.')
     return p[index],float(score[index])
 
-def inverse_color(payload,document):
+def inverse_color(payload,document,*,predictor=None):
     rgb=payload.get('rgb')
-    if not isinstance(rgb,list) or len(rgb)!=3 or any(not isinstance(v,(int,float)) or not math.isfinite(v) or not 0<=v<=255 for v in rgb):
+    if not isinstance(rgb,list) or len(rgb)!=3 or any(type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=255 for v in rgb):
         raise ValueError('목표 RGB는 각각 0~255 사이로 입력해 주세요.')
     strength=float(payload.get('strength',1));tac=float(payload.get('tac',300))
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('반영 강도는 0~1 사이여야 합니다.')
     if not math.isfinite(tac) or not 100<=tac<=400:raise ValueError('총 잉크량 상한은 100~400%여야 합니다.')
     rgb=np.rint(rgb).astype(int);target_lab=rgb_to_lab(rgb)
-    model=PhotoModel(document);limit=int(math.floor(tac*255/100+1e-8))
+    limit=ink_code_limit(tac)
     from prediction import Predictor,gamut_flags
     mode=payload.get('model_mode','photo')
     if mode=='icc':strength=0.
-    predictor=Predictor(document,strength,mode)
+    if predictor is None:
+        predictor=Predictor(document,strength,mode)
+    elif predictor.mode!=mode or predictor.strength!=strength or predictor.model.document is not document:
+        raise ValueError('역산과 정방향 계산의 모드·강도·보정 기준이 일치해야 합니다.')
     to_ink=predictor.to_ink
     def forward(points,input_mode='CMYK'):
         predicted,baseline,cmyk=predictor.forward(points,input_mode)
@@ -66,14 +76,14 @@ def inverse_color(payload,document):
     rpoint,rdelta=_search(rgrid,lambda p:forward(p,'RGB'),target_lab,extra=(np.vstack([base,rgb]),))
     rp,rbase,rink,_=forward([rpoint],'RGB')
     def record(point,predicted,baseline,ink,delta,kind):
-        distance=float(model.nearest(baseline)[0])
+        # Round displayed channels down so their decimal sum also respects TAC.
+        # Report the physical separation total from its original 8-bit codes.
         percentages=(np.floor(ink[0]*10000/255)/100).tolist()
         return {'input_rgb':point.tolist() if kind=='rgb' else baseline[0].tolist(),
                 'cmyk':percentages,'predicted_rgb':predicted[0].tolist(),
                 'baseline_rgb':baseline[0].tolist(),'delta_e76':round(delta,2),
-                'total_ink_percent':round(sum(percentages),2),
-                'near_reference':distance<=12,'distance_from_reference':round(distance,2),
-                'reference_support':reference_support(model,baseline) if mode=='photo' else None}
+                'total_ink_percent':round(INK_PERCENT_BY_CODE[int(ink[0].sum())],2),
+                **single_reference_fields(predictor.model,baseline,mode)}
     cresult=record(cpoint,cp,base,cink,cdelta,'cmyk')
     rresult=record(rpoint,rp,rbase,rink,rdelta,'rgb')
     gamut_warning=bool(gamut_flags([rgb])[0])

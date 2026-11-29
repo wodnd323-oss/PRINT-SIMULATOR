@@ -1,7 +1,8 @@
 """ICC-aware PNG/JPEG import, print preview, and RGB gamut warning."""
-import io,json,pathlib,sys,struct
+import io,json,pathlib,sys,struct,tempfile,zlib
 import numpy as np
 from PIL import Image,ImageCms,ImageOps,UnidentifiedImageError
+from startup_state import REVISION
 
 BASE=pathlib.Path(__file__).resolve().parent
 
@@ -33,6 +34,76 @@ def _png_header(filename):
             stream.seek(4,1)
             if kind==b'IEND':break
         return result
+
+def _gray_alpha16(filename):
+    """Decode native PNG gray/alpha pairs through Pillow's four-byte pixels.
+
+    GA16 and RGBA8 have the same scanline lengths, Adam7 geometry and PNG
+    filter stride. Reframe only the IHDR, keeping orientation and compressed
+    samples unchanged, so the decoder returns all four original sample bytes.
+    """
+    with open(filename, 'rb') as src, tempfile.SpooledTemporaryFile(max_size=2**20) as framed:
+        framed.write(src.read(8))
+        while True:
+            header = src.read(8)
+            if len(header) != 8:
+                raise ValueError('16비트 회색 PNG의 청크가 불완전합니다.')
+            size, kind = struct.unpack('>I4s', header)
+            if kind == b'IHDR':
+                if size != 13:
+                    raise ValueError('올바르지 않은 PNG 헤더입니다.')
+                data = src.read(size)
+                if len(data) != size or data[8:10] != bytes((16, 4)):
+                    raise ValueError('16비트 회색·알파 PNG 헤더를 확인하세요.')
+                data = data[:8] + bytes((8, 6)) + data[10:]
+                framed.write(header + data + struct.pack('>I', zlib.crc32(kind + data)))
+                src.seek(4, 1)
+            elif kind in (b'IDAT', b'eXIf', b'IEND'):
+                framed.write(header)
+                remaining = size + 4
+                while remaining:
+                    part = src.read(min(remaining, 2**20))
+                    if not part:
+                        raise ValueError('16비트 회색 PNG가 잘렸습니다.')
+                    framed.write(part)
+                    remaining -= len(part)
+            else:
+                src.seek(size + 4, 1)
+            if kind == b'IEND':
+                break
+        framed.seek(0)
+        with Image.open(framed) as rgba:
+            ImageOps.exif_transpose(rgba, in_place=True)
+            width, height = rgba.size
+            gray = np.empty((height, width), dtype=np.uint16)
+            alpha = None
+            rows = max(1, 262144 // width)
+            for y in range(0, height, rows):
+                end = min(y + rows, height)
+                strip = np.asarray(rgba.crop((0, y, width, end)))
+                # Wire order is gray MSB, gray LSB, alpha MSB, alpha LSB.
+                pairs = strip.view('>u2').reshape(end - y, width, 2)
+                gray[y:end] = pairs[:, :, 0]
+                opacity = pairs[:, :, 1]
+                if alpha is None and np.any(opacity != 65535):
+                    alpha = np.empty_like(gray)
+                    alpha[:y] = 65535
+                if alpha is not None:
+                    alpha[y:end] = opacity
+        return Image.fromarray(gray), alpha
+
+
+def _composite_white16(rgb, alpha):
+    """Composite into the converted RGB image, limiting scratch space to a strip."""
+    rows = max(1, 262144 // rgb.width)
+    for y in range(0, rgb.height, rows):
+        bounds = (0, y, rgb.width, min(y + rows, rgb.height))
+        tile = np.array(rgb.crop(bounds))
+        opacity = alpha[y:bounds[3], :, None].astype(np.uint32)
+        tile[:] = 255 - ((255 - tile) * opacity + 32767) // 65535
+        rgb.paste(Image.fromarray(tile), (0, y))
+    return rgb
+
 
 def _rgb_matrix(chrm):
     values=np.asarray(chrm,dtype=float)
@@ -132,7 +203,11 @@ def load_source(filename):
             if original.width*original.height>80000000:raise ValueError('이미지가 너무 큽니다. 8천만 픽셀 이하로 줄여 주세요.')
             original_mode=original.mode;icc=original.info.get('icc_profile');format_name=original.format
             metadata=dict(original.info);header=_png_header(filename) if format_name=='PNG' else {}
-            im=ImageOps.exif_transpose(original);im.load()
+            alpha16 = None
+            if (header.get('bit_depth'), header.get('color_type')) == (16, 4):
+                im, alpha16 = _gray_alpha16(filename)
+            else:
+                im=ImageOps.exif_transpose(original);im.load()
     except UnidentifiedImageError as exc:raise ValueError('PNG 또는 JPG 이미지를 읽을 수 없습니다.') from exc
     warnings=[];source=None;metadata_used='ICC'
     if 'cicp' in header:
@@ -141,13 +216,13 @@ def load_source(filename):
         source=srgb_profile();metadata_used='PNG cICP sRGB'
     if header.get('bit_depth')==16 and header.get('color_type')==2 and 'transparency' in metadata:
         raise ValueError('16비트 RGB PNG의 tRNS 투명색을 정확히 읽을 수 없습니다. 색상 관리 프로그램에서 RGBA PNG로 변환해 주세요.')
-    if header.get('bit_depth')==16 and header.get('color_type') in (2,4,6):
+    if header.get('bit_depth')==16 and header.get('color_type') in (2,6):
         warnings.append('16비트 다중 채널 PNG는 이미지 디코더에서 8비트로 줄여 처리합니다. 정밀 색상 비교는 색상 관리 프로그램에서 8비트 sRGB 사본으로 변환한 뒤 확인하세요.')
     if icc and source is None:
         try:source=ImageCms.getOpenProfile(io.BytesIO(icc))
         except (ImageCms.PyCMSError,OSError,TypeError,ValueError):warnings.append('내장 ICC를 읽을 수 없어 다른 색상 정보 또는 기본값을 사용했습니다.')
     space=source.profile.xcolor_space.strip() if source else None
-    gray=original_mode in ('1','L','LA','I','I;16','I;16B','I;16L')
+    gray=im.mode in ('1','L','LA','I','I;16','I;16B','I;16L')
     expected='CMYK' if im.mode=='CMYK' else 'GRAY' if gray else 'RGB'
     valid=space==expected or (gray and space=='RGB')
     assumed=not valid
@@ -175,17 +250,18 @@ def load_source(filename):
         native_gray16=(im.mode.startswith('I;16') or im.mode=='I') and space=='GRAY' and converted is None
         if native_gray16:
             # LCMS receives original 16-bit samples; quantize only its output.
-            im=Image.fromarray(np.asarray(im,dtype=np.uint16))
+            if im.mode != 'I;16':
+                im=Image.fromarray(np.asarray(im,dtype=np.uint16))
             warnings.append('16비트 회색 원본을 내장 ICC로 직접 변환합니다. 화면·예측 출력은 8비트 RGB이므로 최종 양자화 손실은 남습니다.')
         else:
-            if im.mode.startswith('I;16') or im.mode=='I':
-                if converted is None:warnings.append('회색 16비트 입력에 RGB 프로파일/가정을 적용하는 경로는 8비트 정규화를 사용합니다. 원본 정밀도를 모두 보존하지 않습니다.')
+            if converted is None and (im.mode.startswith('I;16') or im.mode=='I'):
+                warnings.append('회색 16비트 입력에 RGB 프로파일/가정을 적용하는 경로는 8비트 정규화를 사용합니다. 원본 정밀도를 모두 보존하지 않습니다.')
                 im=Image.fromarray(np.rint(np.clip(np.asarray(im,dtype=float),0,65535)/257).astype(np.uint8))
             im=converted if converted is not None else im.convert('L') if space=='GRAY' else im.convert('RGBA').convert('RGB')
-        if alpha is not None and alpha.getextrema()!=(255,255):
+        if alpha16 is not None or (alpha is not None and alpha.getextrema()!=(255,255)):
             # Explicit display-referred, encoded-sRGB white composite (not linear-light).
             im=ImageCms.profileToProfile(im,source,srgb_profile(),outputMode='RGB',renderingIntent=1,flags=BPC)
-            im=Image.composite(im,Image.new('RGB',im.size,'white'),alpha)
+            im=_composite_white16(im,alpha16) if alpha16 is not None else Image.composite(im,Image.new('RGB',im.size,'white'),alpha)
             source=srgb_profile();flattened=True
             warnings.append('투명 이미지는 색 변환 후 encoded sRGB에서 흰색에 합성한 미리보기로 검사합니다. 원본 색공간에서의 인쇄 합성이나 넓은 색역 보존을 재현하지 않습니다.')
     info={'input_mode':original_mode,'working_mode':im.mode,'source_profile':description,'embedded_icc':bool(icc),'color_metadata_used':metadata_used,'profile_assumed':assumed,'untagged_sRGB_assumption':metadata_used=='assumed' and im.mode!='CMYK','input_warnings':warnings,'rendering_intent':'relative colorimetric + black point compensation','standard_input':'encoded sRGB white-composited preview' if flattened else 'original profile and channels (gray metadata may be normalized to neutral sRGB)','alpha_composite':'encoded sRGB on white after color conversion' if flattened else None}
@@ -238,7 +314,7 @@ def proof_image(filename,out=None):
     normal.save(d/'RGB_softproof.png',icc_profile=srgb.tobytes())
     Image.fromarray(marked).save(d/'RGB_gamut_warning.png',icc_profile=srgb.tobytes())
     ref.save(d/'RGB_reference.png',icc_profile=srgb.tobytes())
-    report.update({'source':f.name,'render_revision':'11.2-followup-20261130','proof_profile':'Coated FOGRA39 (ISO 12647-2:2004)',
+    report.update({'source':f.name,'render_revision':REVISION,'proof_profile':'Coated FOGRA39 (ISO 12647-2:2004)',
                    'proof_rendering':'source -> FOGRA relative + BPC; FOGRA -> sRGB relative, BPC off to retain simulated ink black',
                    'gamut_check_applicable':gamut_applicable,
                    'gamut_alarm_percent':round(float(mask.mean()*100),3) if gamut_applicable else None,
