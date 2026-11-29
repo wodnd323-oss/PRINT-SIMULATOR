@@ -90,7 +90,9 @@ def _analyze(filename,payload):
         x0,x1=sorted([int(values[0]),int(values[2])]);y0,y1=sorted([int(values[1]),int(values[3])])
         if not(0<=x0<x1<=w and 0<=y0<y1<=h) or x1-x0<4 or y1-y0<4:raise ValueError('이미지 안에서 조금 더 넓은 영역을 선택해 주세요.')
         bounds=[x0,y0,x1,y1]
-    crop=im.crop(tuple(bounds))
+    crop = im if bounds == [0,0,w,h] else im.crop(tuple(bounds))
+    if crop is not im:
+        im.close()
     # Sample each axis independently: never average a short axis into one row.
     thumb=crop.resize((min(crop.width,180),min(crop.height,180)),Image.Resampling.BOX)
     a=np.asarray(thumb,dtype=float);hh,ww=a.shape[:2]
