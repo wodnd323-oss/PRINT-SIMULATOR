@@ -38,7 +38,7 @@ def main():
  assert all(patched[n]==d for n,d in user.items())
  receipt={'base_sha256':BASE_SHA,'all_product_hashes_match':True,'product_files':len(entries),'patch_files':len(changed),
   'user_calibration_upload_export_preserved':True,'photo_model_profiles_defaults_unchanged':all(entries[n]==previous[n] for n in entries if n.startswith('icc/') or n in ('color_model.py','prediction.py','default_calibration.json')),
-  'artifacts':[{'name:x.name,'bytes':x.stat().st_size,'sha256':sha(x.read_bytes())} for x in (full,patch)]}
+  'artifacts':[{'name':x.name,'bytes':x.stat().st_size,'sha256':sha(x.read_bytes())} for x in (full,patch)]}
  (a.out/'BUILD_VERIFICATION.json').write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf8')
  print(json.dumps(receipt))
 if __name__=='__main__':main()
