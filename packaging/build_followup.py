@@ -40,5 +40,6 @@ def main():
   'user_calibration_upload_export_preserved':True,'photo_model_profiles_defaults_unchanged':all(entries[n]==previous[n] for n in entries if n.startswith('icc/') or n in ('color_model.py','prediction.py','default_calibration.json')),
   'artifacts':[{'name':x.name,'bytes':x.stat().st_size,'sha256':sha(x.read_bytes())} for x in (full,patch)]}
  (a.out/'BUILD_VERIFICATION.json').write_text(json.dumps(receipt,indent=2)+'\n',encoding='utf8')
+ (a.out/'SHA256SUMS').write_text(''.join(row['sha256']+'  '+row['name']+'\n' for row in receipt['artifacts']),encoding='utf8')
  print(json.dumps(receipt))
 if __name__=='__main__':main()

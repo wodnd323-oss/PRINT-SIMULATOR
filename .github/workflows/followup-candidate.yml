@@ -68,6 +68,14 @@ jobs:
         run: |
           node verification/v11_2_followup/test_browser.cjs reaudit_v11_2_20261123/released_app evidence/browser
           if ($LASTEXITCODE -ne 0) { throw 'Browser regression gate failed' }
+      - name: Save dated source work and readable instructions
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force candidate | Out-Null
+          git archive --format=zip --output=candidate/HARDYS_Source_Work_20261130.zip HEAD source packaging verification reaudit_v11_2_20261123 .github
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+          Copy-Item source/web/followup_20261130.html candidate/HARDYS_Followup_20261130_KO.html
       - name: Preserve archives and evidence
         if: always()
         uses: actions/upload-artifact@v4

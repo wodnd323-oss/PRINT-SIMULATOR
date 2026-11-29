@@ -38,6 +38,21 @@ async function main(){
  await page.waitForFunction(()=>!state.busy);await delay(300);
  assert.equal(await page.evaluate(()=>state.sourcePick),null);
  report.passed.push('UI-01 real source switch discards old pick');await page.unroute('**/api/pick');
+ // Save a valid point and reject a color/provenance mismatch on the actual server.
+ const provenance=await page.evaluate(async()=>{
+  const asset=currentPage().source;
+  state.sourcePick=await request('/api/pick',{payload:{asset,x:20,y:20}});
+  state.targetPick=await request('/api/pick',{payload:{asset:state.photo,x:20,y:20}});
+  await $('addAnchor').onclick();
+  const saved=await request('/api/model'),anchor=saved.anchors.at(-1);
+  if(anchor.reference_asset!==asset||anchor.photo_asset!==state.photo||anchor.sample_method!=='median7x7_srgb_v1')throw Error('Saved provenance mismatch');
+  const bad=JSON.parse(JSON.stringify(saved));bad.anchors.at(-1).source_rgb[0]=(bad.anchors.at(-1).source_rgb[0]+1)%256;
+  let rejected=false;try{await request('/api/calibration',{payload:bad});}catch(e){rejected=true;}
+  const after=await request('/api/model');
+  return {rejected,unchanged:JSON.stringify(saved)===JSON.stringify(after)};
+ });
+ assert(provenance.rejected&&provenance.unchanged);
+ report.passed.push('UI-01 valid sample saved with provenance; tampered RGB rejected');
  // Sequential network writer persists latest choices, including after reload.
  let saves=0,releaseSave;const saveGate=new Promise(r=>releaseSave=r);
  await page.route('**/api/calibration',async route=>{const n=++saves;const response=await route.fetch();if(n===1)await saveGate;await route.fulfill({response});});
