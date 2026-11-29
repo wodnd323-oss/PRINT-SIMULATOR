@@ -3,6 +3,8 @@ import concurrent.futures
 import contextlib
 import copy
 import json
+import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -41,6 +43,47 @@ class BackendReview(unittest.TestCase):
                            {'source_xy':[8, 7]}, {'target_rgb':[0, 0, 0]}):
                 with self.subTest(update=update), self.assertRaises(ValueError):
                     server.validate_sample_provenance({'anchors':[{**point, **update}]})
+
+    def test_streamed_upload_has_exact_digest_and_cleans_partial_transfers(self):
+        data = b'%PDF-' + bytes(2 * 1024 * 1024)
+        class Reader(io.BytesIO):
+            def read(self, size=-1):
+                if not 0 < size <= 1024 * 1024:
+                    raise AssertionError('unbounded upload read')
+                return super().read(size)
+        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp)):
+            uploads = Path(temp) / 'uploads'
+            uploads.mkdir()
+            path, digest = server.store_upload(Reader(data), len(data), '.pdf', require_pdf=True)
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            self.assertEqual(path.read_bytes(), data)
+            with self.assertRaises(ValueError):
+                server.store_upload(Reader(data), len(data) + 1, '.pdf')
+            self.assertEqual(list(uploads.iterdir()), [path])
+
+    def test_completed_preview_reuses_outputs_and_recovers_incomplete_export(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp)):
+            base = Path(temp)
+            for folder in ('assets', 'exports'):
+                (base / folder).mkdir()
+            asset = 'assets/source.png'
+            Image.new('RGB', (8, 8), (15, 32, 60)).save(base / asset)
+            (base / 'catalog.json').write_text(json.dumps({'cases':[{'pages':[{'source':asset}]}]}))
+            with patch.object(server, 'read_srgb', wraps=server.read_srgb) as read:
+                result = server.preview({'asset':asset})
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(server.preview({'asset':asset}), result)
+                self.assertEqual(read.call_count, 1)
+                (base / result['matched']).unlink()
+                self.assertEqual(server.preview({'asset':asset}), result)
+                self.assertEqual(read.call_count, 2)
+                self.assertTrue((base / result['matched']).is_file())
+
+    def test_completed_jobs_respect_retention_without_evicting_queued_work(self):
+        with patch.object(server, 'JOBS', {'slow':{'status':'queued'}}), patch.object(server, 'MAX_COMPLETED_JOBS', 2):
+            for key in ('a', 'b', 'c'):
+                server.finish_job(key, {'status':'done','result':key})
+            self.assertEqual(set(server.JOBS), {'slow', 'b', 'c'})
 
     def test_model_rejects_ambiguous_enabled_value(self):
         doc = copy.deepcopy(server.model_doc())
