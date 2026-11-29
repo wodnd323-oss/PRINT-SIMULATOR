@@ -1,0 +1,40 @@
+name: Focused review of PDF color spaces and 16-bit gray alpha
+on:
+  push:
+    branches: [review/icc-20261130]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      PYTHONIOENCODING: utf-8
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: a87c6939ed93bedb5f869090c499f038417a6a74
+          path: previous
+      - name: Compare prior and corrected source using the bundled runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download v11.2 --repo wodnd323-oss/PRINT-SIMULATOR --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir downloads
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $zip = 'downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Release hash mismatch' }
+          Expand-Archive $zip downloads/base
+          $python = 'downloads/base/HARDYS_PrintSimulator_v11_2/runtime/python/python.exe'
+          $test = 'verification/v11_2_followup/test_proof_review.py'
+          $fixtures = 'reaudit_v11_2_20261123/proof_inputs/inputs'
+          & $python $test --app previous/source --fixtures $fixtures --out evidence/before --expect-old
+          if ($LASTEXITCODE -ne 0) { throw 'Before comparison failed' }
+          & $python $test --app source --fixtures $fixtures --out evidence/after
+          if ($LASTEXITCODE -ne 0) { throw 'Corrected comparison failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proof-review
+          path: evidence/
