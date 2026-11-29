@@ -23,8 +23,8 @@ from PIL import Image
 
 class BackendReview(unittest.TestCase):
     def test_manual_anchors_validate_both_roles_and_decode_each_image_once(self):
-        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp)):
-            base = Path(temp)
+        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp).resolve()):
+            base = Path(temp).resolve()
             assets = base / 'assets'
             assets.mkdir()
             source, photo = 'assets/source.png', 'assets/photo.png'
@@ -51,8 +51,8 @@ class BackendReview(unittest.TestCase):
                 if not 0 < size <= 1024 * 1024:
                     raise AssertionError('unbounded upload read')
                 return super().read(size)
-        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp)):
-            uploads = Path(temp) / 'uploads'
+        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp).resolve()):
+            uploads = Path(temp).resolve() / 'uploads'
             uploads.mkdir()
             path, digest = server.store_upload(Reader(data), len(data), '.pdf', require_pdf=True)
             self.assertEqual(digest, hashlib.sha256(data).hexdigest())
@@ -62,8 +62,8 @@ class BackendReview(unittest.TestCase):
             self.assertEqual(list(uploads.iterdir()), [path])
 
     def test_completed_preview_reuses_outputs_and_recovers_incomplete_export(self):
-        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp)):
-            base = Path(temp)
+        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp).resolve()):
+            base = Path(temp).resolve()
             for folder in ('assets', 'exports'):
                 (base / folder).mkdir()
             asset = 'assets/source.png'
@@ -87,8 +87,8 @@ class BackendReview(unittest.TestCase):
 
     def test_pdf_reimport_repairs_partial_files_and_damaged_manifest(self):
         from pypdf import PdfWriter
-        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp)):
-            root = Path(temp)
+        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp).resolve()):
+            root = Path(temp).resolve()
             for sub in ('uploads', 'renders'):
                 (root / sub).mkdir()
             buffer = io.BytesIO()
@@ -124,13 +124,13 @@ class BackendReview(unittest.TestCase):
     def test_failed_job_finishes_even_when_diagnostic_log_cannot_be_written(self):
         def fail():
             raise ValueError('expected job error')
-        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp)):
+        with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp).resolve()):
             server.job_run('review-test-job', fail)
             self.assertEqual(server.JOBS.pop('review-test-job'), {'status':'error', 'error':'expected job error'})
 
     def test_invalid_active_record_and_url_do_not_block_launch(self):
-        with tempfile.TemporaryDirectory() as temp, patch.object(launch, 'STATE', Path(temp)):
-            path = Path(temp)
+        with tempfile.TemporaryDirectory() as temp, patch.object(launch, 'STATE', Path(temp).resolve()):
+            path = Path(temp).resolve()
             (path / 'active_instance.json').write_text('[]', encoding='utf8')
             (path / 'current_url.txt').write_bytes(bytes([255]))
             self.assertEqual(list(launch.urls()), ['http://127.0.0.1:8766'])
