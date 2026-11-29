@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,7 @@ def main():
     parser.add_argument('--before',type=Path)
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--input',type=Path)
+    parser.add_argument('--repeats',type=int,choices=(1,2,3,5),default=3)
     args=parser.parse_args()
     app=args.app.resolve()
     if args.input:
@@ -91,21 +93,31 @@ def main():
         root=Path(work)
         make_fixtures(before,root)
         for source in sorted(root.iterdir()):
-            records=[]
-            for name,installation in [('r2',before),('candidate',app)]:
-                exe=installation/'runtime/python/python.exe'
-                output=root/f'{name}_{source.name}'
-                command=[str(exe),str(Path(__file__).resolve()),'--app',str(installation),
-                         '--out',str(output),'--input',str(source)]
-                logs=subprocess.check_output(command,env=env,text=True,encoding='utf8',timeout=180)
-                records.append(json.loads(logs.splitlines()[-1]))
-            old,new=records
-            assert old['report']==new['report'],(source.name,old['report'],new['report'])
-            assert old['files']==new['files'],(source.name,old['files'],new['files'])
-            results[source.name]={'old_seconds':round(old['seconds'],4),'new_seconds':round(new['seconds'],4),
-                'old_peak_mib':round(old['peak_mib'],1),'new_peak_mib':round(new['peak_mib'],1),
-                'identical_pixels_profiles_reports':True,'gamut_alarm_percent':new['report']['gamut_alarm_percent'],
-                'files':new['files']}
+            records={'r2':[],'candidate':[]}
+            for attempt in range(args.repeats):
+                installations=[('r2',before),('candidate',app)]
+                if attempt % 2:
+                    installations.reverse()
+                for name,installation in installations:
+                    exe=installation/'runtime/python/python.exe'
+                    output=root/f'{name}_{source.name}'
+                    command=[str(exe),str(Path(__file__).resolve()),'--app',str(installation),
+                             '--out',str(output),'--input',str(source)]
+                    logs=subprocess.check_output(command,env=env,text=True,encoding='utf8',timeout=180)
+                    records[name].append(json.loads(logs.splitlines()[-1]))
+            old=records['r2'][0]
+            for group in records.values():
+                for actual in group:
+                    assert old['report']==actual['report'],(source.name,old['report'],actual['report'])
+                    assert old['files']==actual['files'],(source.name,old['files'],actual['files'])
+            summary={'identical_pixels_profiles_reports':True,'gamut_alarm_percent':old['report']['gamut_alarm_percent'],
+                     'files':old['files'],'paired_repetitions':args.repeats}
+            for name,group in [('old',records['r2']),('new',records['candidate'])]:
+                for field,places in [('seconds',4),('peak_mib',1)]:
+                    values=[round(rec[field],places) for rec in group]
+                    summary[name+'_'+field]=statistics.median(values)
+                    summary[name+'_'+field+'_samples']=values
+            results[source.name]=summary
     args.out.parent.mkdir(parents=True,exist_ok=True)
     args.out.write_text(json.dumps(results,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
     print(json.dumps({k:{f:v for f,v in rec.items() if f!='files'} for k,rec in results.items()}))
