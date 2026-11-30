@@ -35,6 +35,8 @@ jobs:
           $app = Join-Path $env:RUNNER_TEMP 'pdf-candidate'
           Copy-Item $before $app -Recurse
           Copy-Item source/proof_pdf.py,source/pdf_pages.py -Destination $app
+          git cat-file blob 753cecc8930501ab72823c2dfe31d8d1e68dd17c > "$app/server.py"
+          if ($LASTEXITCODE) { throw 'R4 server source unavailable' }
           & "$app/runtime/python/python.exe" verification/v11_2_followup/test_r4_pdf.py --app $app --before $before --out evidence/after/r4_pdf.json
           if ($LASTEXITCODE) { throw 'Progressive PDF checks failed' }
           Get-Content evidence/after/r4_pdf.json >> $env:GITHUB_STEP_SUMMARY

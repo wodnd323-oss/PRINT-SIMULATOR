@@ -155,10 +155,32 @@ def exercise(root, app, before):
     finish()
     assert restarted.status(identifier)['progressive']['complete']
     equal_pages(old, out, 6)
+    # Both supported import routes may render the same document. Keep one
+    # catalogue choice while keeping every historical reference usable.
+    import server
+    with patch.object(server, 'BASE', root), patch.object(server, 'PDF_PAGES', restarted):
+        legacy = server.render_pdf_upload(pdf, sha, 'legacy.pdf')
+        progressive = restarted.status(identifier)
+        assert legacy['id'] == progressive['id']
+        assert legacy['pages'][0]['source'] != progressive['pages'][0]['source']
+        catalogue = server.render_records(catalog=True)
+        assert len(catalogue) == 1 and catalogue[0]['pages'] == progressive['pages']
+        allowed = {p['source'] for case in server.render_records() for p in case['pages']}
+        historical = {p['source'] for case in server.render_records(False) for p in case['pages'] if 'source' in p}
+        original_sources = {legacy['pages'][0]['source'], progressive['pages'][0]['source']}
+        assert original_sources <= allowed and original_sources <= historical
+        photo = progressive['pages'][0]['source']
+        atomic_json(root/'catalog.json', {'cases':[], 'photo':photo})
+        rgb = server.sample_asset(photo, [12, 12])['rgb']
+        samples = [dict(sample_method='median7x7_srgb_v1', reference_asset=src, photo_asset=photo,
+                        source_xy=[12,12], target_xy=[12,12], source_rgb=rgb, target_rgb=rgb)
+                   for src in original_sources]
+        server.validate_sample_provenance({'anchors': samples})
     # The simulated dead worker never ran again; release its private scratch files.
     interrupted.docs[interrupted.key(identifier)].close()
     return dict(pages=6, requested_page=6, equal_decoded_pngs=24, equal_ink_reports=6,
                 icc_equal_except_creation_date=True, exact_preview_metadata_except_revision=True,
+                legacy_and_progressive_catalogue_and_anchor_sources_verified=True,
                 orphaned_scratch_reclaimed=True, completed_status_recovered_from_disk=True, shared_upload_job=True, verified_warm_cache=True, damaged_group_recovered=True,
                 interrupted_and_failed_work_recovered=True, stale_revision_ignored=True,
                 sample='six 331–336 by 211–216 pt mixed-RGB/CMYK/gray pages at 120 dpi',
