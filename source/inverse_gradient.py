@@ -1,5 +1,5 @@
 """Read a target gradient and jointly fit printable RGB gradient stops."""
-import hashlib,json,math,pathlib,itertools
+import filecmp,hashlib,json,math,pathlib,itertools,secrets,tempfile
 import numpy as np
 from PIL import Image,ImageCms
 from color_model import rgb_to_lab,save_srgb
@@ -183,11 +183,46 @@ def _analyze(filename,payload):
     info['preview_sampling'] = 'aspect-preserving within pixel budget; at least 33 short-axis samples or original short axis if smaller'
     return target,axis,preview,info
 
-def inverse_gradient(filename,payload,document):
+def publish_gradient(stage, destination, begin_publish):
+    """Expose only a fully validated set; keep previously returned paths intact."""
+    files = sorted(stage.iterdir())
+    def identical(folder):
+        if not folder.is_dir() or {item.name for item in folder.iterdir()} != {item.name for item in files}:
+            return False
+        return all((folder / path.name).is_file() and filecmp.cmp(path, folder / path.name, shallow=False)
+                   for path in files)
+    if destination.exists():
+        if identical(destination):
+            if begin_publish is not None:
+                begin_publish()
+            return destination
+        # A previous (for example manually edited) export has the same input key.
+        # Content-based suffix lets repeat requests reuse the completed replacement.
+        digest = hashlib.sha256()
+        for path in files:
+            with path.open('rb') as stream:
+                digest.update(path.name.encode())
+                digest.update(hashlib.file_digest(stream, 'sha256').digest())
+        destination = destination.with_name(destination.name + '_' + digest.hexdigest()[:20])
+        if destination.exists() and not identical(destination):
+            destination = destination.with_name(destination.name + '_' + secrets.token_hex(8))
+    if begin_publish is not None:
+        begin_publish()
+    if not destination.exists():
+        stage.rename(destination)
+    return destination
+
+
+def inverse_gradient(filename,payload,document,*,checkpoint=None,begin_publish=None):
+    def check():
+        if checkpoint is not None:
+            checkpoint()
+    check()
     strength=float(payload.get('strength',1));tac=float(payload.get('tac',300))
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('반영 강도는 0~1 사이여야 합니다.')
     if not math.isfinite(tac) or not 100<=tac<=400:raise ValueError('잉크량 상한은 100~400%여야 합니다.')
     target,axis,target_preview,analysis=_analyze(filename,payload)
+    check()
     limit=ink_code_limit(tac)
     from prediction import Predictor,gamut_flags,image
     mode=payload.get('model_mode','photo')
@@ -204,12 +239,13 @@ def inverse_gradient(filename,payload,document):
     alarms = gamut_flags(target)
     search_work = {'coarse_tables': {}, 'target_alarms': {
         tuple(color): bool(alarm) for color, alarm in zip(target, alarms)}}
-    endpoints=[inverse_color({'rgb':target[n].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document,predictor=predictor,_gradient_work=search_work) for n in (0,-1)]
+    endpoints=[inverse_color({'rgb':target[n].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document,predictor=predictor,_gradient_work=search_work,checkpoint=checkpoint) for n in (0,-1)]
     seeds=[np.array([r['rgb_result']['input_rgb'] for r in endpoints]).reshape(-1),target[[0,-1]].reshape(-1),np.full(6,255)]
     # The search revisits stops when refining several seeds. Scores depend
     # only on these 6 or 9 bytes during this request's fixed forward model.
     scores_by_stops = {}
     def score(candidates,count):
+        check()
         candidates = np.asarray(candidates,dtype=np.uint8).reshape(-1,count,3)
         keys = [row.tobytes() for row in candidates]
         missing = [i for i,key in enumerate(keys) if key not in scores_by_stops]
@@ -246,6 +282,7 @@ def inverse_gradient(filename,payload,document):
             return repaired_stops[key]
         # Verify every quantized RGB state, rather than only 513 sample points.
         for _ in range(256):
+            check()
             states = _quantized_ramp(stops)
             fine_ink = np.asarray(ImageCms.applyTransform(image(states), predictor.to_ink)).reshape(-1,4)
             max_ink = int(fine_ink.sum(axis=1).max())
@@ -281,7 +318,7 @@ def inverse_gradient(filename,payload,document):
         alternatives.extend([result(feasible),result(fit([feasible],2))])
     two=min(alternatives,key=final_cost);three=None
     if (two['mean_delta_e76']>3 or two['max_delta_e76']>6) and analysis['spatial_residual_delta_e76']<=5:
-        middle=inverse_color({'rgb':target[16].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document,predictor=predictor,_gradient_work=search_work)['rgb_result']['input_rgb']
+        middle=inverse_color({'rgb':target[16].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document,predictor=predictor,_gradient_work=search_work,checkpoint=checkpoint)['rgb_result']['input_rgb']
         seed3=[two['stops'][0]['input_rgb'],middle,two['stops'][1]['input_rgb']]
         # A two-stop fit can move both endpoints far from their target colors
         # while compromising for a bright/dark middle. Retain that candidate,
@@ -298,30 +335,40 @@ def inverse_gradient(filename,payload,document):
         constant=min(alternatives,key=final_cost)
         if constant['mean_delta_e76']<two['mean_delta_e76']-.35:three=constant
     key=hashlib.sha256(('gradient-export-v2\0'+json.dumps(payload,sort_keys=True)+json.dumps(document,sort_keys=True)+str(pathlib.Path(filename).stat().st_mtime_ns)).encode()).hexdigest()[:20]
-    out=BASE/'exports'/('gradient_'+key);out.mkdir(exist_ok=True)
-    save_srgb(target_preview,out/'target.png')
-    ph,pw=target_preview.height,target_preview.width
-    yy,xx=np.meshgrid(np.linspace(0,1,ph),np.linspace(0,1,pw),indexing='ij')
-    t=(xx*axis[0]+yy*axis[1]-np.minimum(axis,0).sum())/np.abs(axis).sum()
-    # Preserve the full H×W×3 matrix shape used by the reference implementation
-    # for Lab distances; reuse this identical target if both variants are saved.
-    preview_target_lab = rgb_to_lab(np.asarray(target_preview))
-    def previews(record,name):
-        input_pixels=np.clip(np.rint(_curve([s['input_rgb'] for s in record['stops']],t.reshape(-1))),0,255).astype(np.uint8).reshape(ph,pw,3)
-        # Forward each distinct stored RGB code once. A full preview can have
-        # 210,000 pixels but only a few hundred different ramp colors.
-        rows = input_pixels.reshape(-1,3)
-        _, first, lookup = np.unique(_rgb_codes(rows), return_index=True, return_inverse=True)
-        predicted,actual_ink=forward(rows[first])
-        actual_max=int(actual_ink.sum(axis=1).max())
-        if actual_max>limit:raise ValueError('저장 이미지의 잉크량 검증에 실패했습니다. 결과를 사용하지 마세요.')
-        output_pixels=predicted[lookup.reshape(-1)].astype(np.uint8).reshape(ph,pw,3)
-        errors=np.linalg.norm(rgb_to_lab(output_pixels)-preview_target_lab,axis=-1)
-        record['saved_png_max_ink_percent']=float(actual_max*100/255)
-        record['saved_png_mean_delta_e76']=float(errors.mean())
-        record['saved_png_max_delta_e76']=float(errors.max())
-        save_srgb(Image.fromarray(input_pixels),out/(name+'_input.png'));save_srgb(Image.fromarray(output_pixels),out/(name+'_predicted.png'))
-        record['input_preview']=(out/(name+'_input.png')).relative_to(BASE).as_posix();record['predicted_preview']=(out/(name+'_predicted.png')).relative_to(BASE).as_posix()
-    previews(two,'two')
-    if three:previews(three,'three')
+    destination = BASE / 'exports' / ('gradient_' + key)
+    with tempfile.TemporaryDirectory(prefix='.gradient_', dir=BASE) as tmp:
+        out = pathlib.Path(tmp) / 'bundle'
+        out.mkdir()
+        check()
+        save_srgb(target_preview,out/'target.png')
+        ph,pw=target_preview.height,target_preview.width
+        yy,xx=np.meshgrid(np.linspace(0,1,ph),np.linspace(0,1,pw),indexing='ij')
+        t=(xx*axis[0]+yy*axis[1]-np.minimum(axis,0).sum())/np.abs(axis).sum()
+        # Preserve the full H×W×3 matrix shape used by the reference implementation
+        # for Lab distances; reuse this identical target if both variants are saved.
+        preview_target_lab = rgb_to_lab(np.asarray(target_preview))
+        def previews(record,name):
+            check()
+            input_pixels=np.clip(np.rint(_curve([s['input_rgb'] for s in record['stops']],t.reshape(-1))),0,255).astype(np.uint8).reshape(ph,pw,3)
+            # Forward each distinct stored RGB code once. A full preview can have
+            # 210,000 pixels but only a few hundred different ramp colors.
+            rows = input_pixels.reshape(-1,3)
+            _, first, lookup = np.unique(_rgb_codes(rows), return_index=True, return_inverse=True)
+            predicted,actual_ink=forward(rows[first])
+            actual_max=int(actual_ink.sum(axis=1).max())
+            if actual_max>limit:raise ValueError('저장 이미지의 잉크량 검증에 실패했습니다. 결과를 사용하지 마세요.')
+            output_pixels=predicted[lookup.reshape(-1)].astype(np.uint8).reshape(ph,pw,3)
+            errors=np.linalg.norm(rgb_to_lab(output_pixels)-preview_target_lab,axis=-1)
+            record['saved_png_max_ink_percent']=float(actual_max*100/255)
+            record['saved_png_mean_delta_e76']=float(errors.mean())
+            record['saved_png_max_delta_e76']=float(errors.max())
+            save_srgb(Image.fromarray(input_pixels),out/(name+'_input.png'));save_srgb(Image.fromarray(output_pixels),out/(name+'_predicted.png'))
+        previews(two,'two')
+        if three:previews(three,'three')
+        check()
+        out = publish_gradient(out, destination, begin_publish)
+    for name, record in [('two', two), ('three', three)]:
+        if record is not None:
+            record['input_preview'] = (out / (name + '_input.png')).relative_to(BASE).as_posix()
+            record['predicted_preview'] = (out / (name + '_predicted.png')).relative_to(BASE).as_posix()
     return {'analysis':analysis,'target_stops':[target[0].tolist(),target[-1].tolist()],'target_preview':(out/'target.png').relative_to(BASE).as_posix(),'two_stop':two,'three_stop':three,'strength':strength,'tac_limit':tac,'model_mode':mode,'input_cmyk_profile':predictor.input_profile,'icc_gamut_warning_percent':round(float(alarms.mean()*100),2),'icc_gamut_scope':'FOGRA39 target-color sample alarm; not empirical fit residual','extrapolated_sample_percent':two['reference_support']['extrapolated_percent'] if mode=='photo' else None,'model_name':document.get('name'),'metric':'Delta E 76, sRGB-derived D65 Lab','interpolation':'encoded sRGB linear interpolation','note':'사진 모드는 sRGB 입력을 새 사진 모델로 직접 예측합니다. ICC 모드는 별도 FOGRA39 표준 조건입니다. 색차 임계값과 ICC 색역 경고는 다르며, 경고 없음은 4도 재현 보장이 아닙니다. 최종 인쇄 PDF로 확인해 주세요. 사진 보정과 방향·색 추출은 추정입니다.'}
