@@ -242,6 +242,21 @@ async function main(){
     latest.resolve({job:'B-page'});await tick();h.jobs.find(row=>row.job==='B-page').resolve(h.preview('assets/B_source.png'));await switchCase;
     record('A late PDF status response cannot change the selected case or output',h.state.current.id==='B'&&h.$('pdfProgress').hidden&&h.state.displayOutput.path.includes('B_source'));
   }
+  {
+    const h=harness();
+    const pick=()=>h.ctx.pick({currentTarget:h.$('photoImage'),clientX:10,clientY:20},'target');
+    const old=pick(),oldRequest=h.requests.at(-1);
+    const upload=h.$('photoInput').onchange({target:{files:[{name:'B.png',type:'image/png'}]}});
+    const receipt=h.requests.at(-1);
+    await pick();
+    assert.equal(h.requests.at(-1),receipt);
+    oldRequest.resolve({rgb:[111,1,1],xy:[10,20]});await old;
+    receipt.resolve({photo:'assets/B.png',name:'B',info:{source_profile:'sRGB'}});await upload;
+    assert.equal(h.state.targetPick,null);
+    const fresh=pick(),newRequest=h.requests.at(-1);assert.equal(newRequest.payload.asset,'assets/B.png');
+    newRequest.resolve({rgb:[1,111,1],xy:[10,20]});await fresh;
+    record('Reference replacement excludes old-photo clicks through upload and accepts the new photo',h.state.targetPick.asset==='assets/B.png'&&h.state.targetPick.rgb[1]===111);
+  }
   report.completed=true;
 }
 main().catch(e=>{report.completed=false;report.failure=e.stack;process.exitCode=1;}).finally(()=>{fs.writeFileSync(path.join(OUT,'ui_state_results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));});

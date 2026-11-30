@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);
-const state={catalog:null,calibration:null,current:null,page:0,preview:null,photo:null,photoName:'7번 파란 케이스',sourcePick:null,targetPick:null,busy:false,busyOperations:0,selectionSequence:0,photoSequence:0,pendingCalibration:0,sequence:0,inverseSequence:0,colorSequence:0,colorKind:'rgb',pickSequence:{source:0,target:0},calibrationSequence:0,calibrationQueue:Promise.resolve(),confirmedCalibration:null};
+const state={catalog:null,calibration:null,current:null,page:0,preview:null,photo:null,photoName:'7번 파란 케이스',sourcePick:null,targetPick:null,busy:false,busyOperations:0,selectionSequence:0,photoSequence:0,replacingPhoto:false,pendingCalibration:0,sequence:0,inverseSequence:0,colorSequence:0,colorKind:'rgb',pickSequence:{source:0,target:0},calibrationSequence:0,calibrationQueue:Promise.resolve(),confirmedCalibration:null};
 const assetURL=p=>'/'+p.split('/').map(encodeURIComponent).join('/');
 const safeText=value=>String(value??'');
 function status(text,busy=false){$('status').textContent=text;$('status').classList.toggle('busy',busy);}
@@ -146,6 +146,13 @@ function renderPdfProgress(item,notice=''){
   display.hidden=!progress;
   if(!progress){display.textContent='';return;}
   const pages=item.pages;
+  const options=$('pageSelect').options;
+  pages.forEach((page,i)=>{
+    const option=options[i];if(!option)return;
+    const stage=page.relative&&page.TAC300?'준비됨':page.source?'원본 준비됨':'대기';
+    const label=(i+1)+' / '+pages.length+' · '+stage;
+    if(option.textContent!==label)option.textContent=label;
+  });
   const details=['준비 완료 '+progress.ready_pages+' / '+pages.length+'쪽'];
   if(progress.error)details.push('PDF 처리 오류: '+progress.error);
   else if(notice)details.push(notice);
@@ -258,7 +265,7 @@ async function saveCalibration(document=state.calibration,route='/api/calibratio
   state.calibrationQueue=save.catch(()=>false);return save;
 }
 async function pick(event,side){
-  if(!$('pickMode').checked||(side==='source'&&!currentPage()?.source))return;const im=event.currentTarget,rect=im.getBoundingClientRect();if(im.complete===false||!im.naturalWidth||!rect.width||!rect.height)return;
+  if(!$('pickMode').checked||(side==='source'&&!currentPage()?.source)||(side==='target'&&state.replacingPhoto))return;const im=event.currentTarget,rect=im.getBoundingClientRect();if(im.complete===false||!im.naturalWidth||!rect.width||!rect.height)return;
   const x=Math.floor((event.clientX-rect.left)/rect.width*im.naturalWidth),y=Math.floor((event.clientY-rect.top)/rect.height*im.naturalHeight);
   const asset=side==='source'?currentPage().source:state.photo,sequence=++state.pickSequence[side];
   state[side+'Pick']=null;
@@ -400,13 +407,13 @@ function bind(){
   $('pdfInput').onchange=e=>{const file=e.target.files[0];e.target.value='';importFile(file);};$('rgbInput').onchange=e=>{const file=e.target.files[0];e.target.value='';importFile(file,'rgb');};
   $('caseSelect').onchange=e=>selectCase(e.target.value);$('pageSelect').onchange=e=>changePage(Number(e.target.value));
   $('zoomSelect').onchange=fitImages;['beforeImage','afterImage'].forEach(id=>$(id).onload=fitImages);
-  $('strength').oninput=()=>{$('strengthValue').textContent=$('strength').value+'%';resetColorResult();};$('strength').onchange=()=>{resetInverseResult();refreshPreview();if($('colorDialog').open)checkColor(state.colorKind);};$('viewSelect').onchange=paintView;
+  $('strength').oninput=()=>{$('strengthValue').textContent=$('strength').value+'%';invalidatePredictions();};$('strength').onchange=()=>{resetInverseResult();refreshPreview();if($('colorDialog').open)checkColor(state.colorKind);};$('viewSelect').onchange=paintView;
   $('rangeBtn').onclick=()=>{$('viewSelect').value=$('viewSelect').value==='range'?'matched':'range';paintView();};
   $('pickMode').onchange=()=>{const value=$('pickMode').checked;['beforeImage','photoImage'].forEach(id=>$(id).classList.toggle('pick',value));};
   $('beforeImage').onclick=e=>pick(e,'source');$('photoImage').onclick=e=>pick(e,'target');
   $('photoInput').onchange=async e=>{
     const file=e.target.files[0];e.target.value='';if(!file)return;
-    const sequence=++state.photoSequence;
+    const sequence=++state.photoSequence;state.replacingPhoto=true;
     state.pickSequence.target++;state.targetPick=null;
     $('targetSwatch').style.background='white';$('targetValue').textContent='기준 사진을 클릭하세요';
     const finish=beginBusy('기준 사진의 색상 프로파일 해석 중…');
@@ -417,7 +424,7 @@ function bind(){
       $('photoCaption').textContent=r.name+' · '+r.info.source_profile+' → sRGB'+(r.info.profile_assumed?' (프로파일 가정)':'')+(r.info.input_warnings?.length?' · '+r.info.input_warnings.join(' '):'');
       status('사진 변경 완료 · 기준점을 새로 추가하세요');
     }catch(err){if(sequence===state.photoSequence){error(err.message);status('파일 확인 필요');}}
-    finally{finish();}
+    finally{if(sequence===state.photoSequence)state.replacingPhoto=false;finish();}
   };
   $('addAnchor').onclick=async()=>{
     if(!state.sourcePick||!state.targetPick){error('색 선택 모드를 켠 뒤 왼쪽 예상색과 기준 사진에서 같은 인쇄 요소를 각각 클릭해 주세요.');return;}
