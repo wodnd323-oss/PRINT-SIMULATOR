@@ -52,10 +52,10 @@ def initialize_model():
 def model_doc():
     with LOCK:return validate_model(load_json(MODEL_PATH))
 
-def render_records(current_revision=True):
+def render_records(current_revision=True, *, catalog=False):
     records = []
     renders = BASE / 'renders'
-    paths = list(renders.glob('*/record.json'))
+    paths = sorted(renders.glob('*/record.json'))
     if not current_revision:
         paths.extend(renders.glob('*/partial_record.json'))
     for path in paths:
@@ -72,13 +72,20 @@ def render_records(current_revision=True):
                 records.append(record)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
-    if PDF_PAGES is not None:
-        active = PDF_PAGES.records()
-        if not current_revision:
-            return records + active
-        active_ids = {record['id'] for record in active}
-        records = [record for record in records if record.get('id') not in active_ids] + active
-    return records
+    active = PDF_PAGES.records() if PDF_PAGES is not None else []
+    if catalog:
+        # A legacy import and a progressive import can reference different
+        # ready files for one PDF. Show one choice and keep both source paths
+        # available to preview and saved-anchor verification.
+        by_id = {}
+        for record in records:
+            identifier = record.get('id')
+            if isinstance(identifier, str) and (identifier not in by_id or 'progressive' in record):
+                by_id[identifier] = record
+        for record in active:
+            by_id[record['id']] = record
+        return list(by_id.values())
+    return records + active
 
 PDF_PAGES = None
 initialize_model()
@@ -527,7 +534,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if route=='/health':return self.send_json({'app':'HARDYS_PrintSimulator_Global','version':BUILD,'revision':REVISION,'root_id':ROOT_ID,'pid':os.getpid(),'startup_id':STARTUP_ID})
             if route=='/api/session':return self.send_json({'token':TOKEN,'root_id':ROOT_ID,'version':BUILD})
             if route=='/api/state':
-                catalog=load_json(BASE/'catalog.json');catalog['cases'] += render_records()
+                catalog=load_json(BASE/'catalog.json');catalog['cases'] += render_records(catalog=True)
                 return self.send_json({'catalog':catalog,'calibration':model_doc(),'migration_notice':MIGRATION_NOTICE})
             if route=='/api/job':
                 key=urllib.parse.parse_qs(url.query).get('id',[''])[0]
