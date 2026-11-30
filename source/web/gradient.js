@@ -1,7 +1,7 @@
 'use strict';
-const gradientState={asset:null,image:null,rect:null,line:[],drag:null,result:null,requestContext:null,selectedVariant:'two_stop',preferredVariant:null,uploading:false,running:false,sequence:0};
+const gradientState={asset:null,image:null,rect:null,line:[],drag:null,result:null,requestContext:null,selectedVariant:'two_stop',preferredVariant:null,uploading:false,uploadSequence:0,running:false,sequence:0};
 function gradientMessage(text){$('gradientMessage').textContent=text;}
-function gradientResetResult(){gradientState.sequence++;if($('gradientCompareDialog').open)$('gradientCompareDialog').close();gradientState.result=null;gradientState.requestContext=null;$('gradientResult').hidden=true;gradientMessage('');}
+function gradientResetResult(){cancelInverse('gradient');gradientState.running=false;gradientState.sequence++;if($('gradientCompareDialog').open)$('gradientCompareDialog').close();gradientState.result=null;gradientState.requestContext=null;$('gradientResult').hidden=true;gradientMessage('');}
 function gradientVariantLabel(key){return key==='three_stop'?'3색':'2색';}
 function gradientSelectedVariant(result=gradientState.result){return result&&result[gradientState.selectedVariant]?gradientState.selectedVariant:'two_stop';}
 function gradientSelectedRecord(result=gradientState.result){return result?result[gradientSelectedVariant(result)]:null;}
@@ -89,17 +89,20 @@ function paintTargetImage(){
   if(gradientState.line.length){ctx.fillStyle='#ffe04c';ctx.font='bold 14px sans-serif';ctx.beginPath();gradientState.line.forEach((p,i)=>{if(i)ctx.lineTo(p[0]*scaleX,p[1]*scaleY);else ctx.moveTo(p[0]*scaleX,p[1]*scaleY);});ctx.stroke();gradientState.line.forEach((p,i)=>{ctx.beginPath();ctx.arc(p[0]*scaleX,p[1]*scaleY,5,0,Math.PI*2);ctx.fill();ctx.fillText(String(i+1),p[0]*scaleX+8,p[1]*scaleY+16);});}
 }
 async function uploadTargetImage(file){
-  if(!file)return;if(gradientState.running||gradientState.uploading)return;
+  if(!file)return;
   if(!/\.(png|jpe?g)$/i.test(file.name)){gradientMessage('목표 이미지는 PNG 또는 JPG를 선택해 주세요.');return;}
   if(file.size>220*1024*1024){gradientMessage('220MB 이하 이미지를 선택해 주세요.');return;}
+  const upload=++gradientState.uploadSequence;
   gradientState.uploading=true;resetInverseResult();gradientResetResult();gradientMessage('목표 이미지의 색상 프로파일을 읽고 있습니다…');
   $('calculateGradient').disabled=true;
   try{
     const r=await request('/api/photo?name='+encodeURIComponent(file.name),{body:file,type:file.type||'application/octet-stream'});
+    if(upload!==gradientState.uploadSequence)return false;
     const im=new Image();await new Promise((resolve,reject)=>{im.onload=resolve;im.onerror=()=>reject(Error('이미지 미리보기를 열 수 없습니다.'));im.src=assetURL(r.photo);});
+    if(upload!==gradientState.uploadSequence)return false;
     gradientState.asset=r.photo;gradientState.image=im;gradientState.rect=null;gradientState.line=[];$('targetImageTool').value='auto';$('targetImageArea').hidden=false;
     $('targetImageCaption').textContent=file.name+' · '+r.info.source_profile+' → sRGB'+(r.info.profile_assumed?' (프로파일 가정)':'')+(r.info.input_warnings?.length?' · '+r.info.input_warnings.join(' '):'');paintTargetImage();gradientMessage('전체 그림을 자동 분석할 수 있습니다. 포장 이미지라면 그라데이션 부분만 영역으로 선택하세요.');return true;
-  }catch(e){gradientMessage(e.message);return false;}finally{gradientState.uploading=false;$('calculateGradient').disabled=false;}
+  }catch(e){if(upload===gradientState.uploadSequence)gradientMessage(e.message);return false;}finally{if(upload===gradientState.uploadSequence){gradientState.uploading=false;$('calculateGradient').disabled=false;}}
 }
 function gradientRows(record,parent,result){
   parent.replaceChildren();record.stops.forEach((s,index)=>{
@@ -113,7 +116,7 @@ function gradientRows(record,parent,result){
   });
 }
 async function runGradient(){
-  if(gradientState.running||gradientState.uploading||$('calculateInverse').disabled)return;
+  if(gradientState.uploading)return;
   let sequence;
   try{
     if(!gradientState.asset)throw Error('먼저 목표 이미지를 올려 주세요.');
@@ -122,13 +125,17 @@ async function runGradient(){
     if(tool==='rect'){if(!gradientState.rect)throw Error('그라데이션만 있는 영역을 드래그해 선택해 주세요.');payload.rect=gradientState.rect;}
     if(tool==='line'){if(gradientState.line.length!==2)throw Error('색상 1과 색상 2의 위치를 차례로 클릭해 주세요.');payload.line=gradientState.line;}
     const context={line:payload.line?.map(point=>point.slice()),rect:payload.rect?.slice(),image_size:gradientState.image?[gradientState.image.naturalWidth,gradientState.image.naturalHeight]:null};
-    gradientState.running=true;gradientResetResult();sequence=gradientState.sequence;['calculateGradient','targetImageTool','targetImageInput','inverseMode','inverseTac','calculateInverse'].forEach(id=>$(id).disabled=true);gradientMessage('두 입력색을 역산하고 중간 구간의 인쇄 예상색까지 비교하고 있습니다…');
-    if(state.pendingCalibration)await state.calibrationQueue;
-    if(sequence!==gradientState.sequence)return;
-    const j=await request('/api/inverse-gradient',{payload});const r=await waitJob(j.job);if(sequence!==gradientState.sequence)return;gradientState.result=r;
+    resetInverseResult();gradientResetResult();gradientState.running=true;sequence=gradientState.sequence;gradientMessage('두 입력색을 역산하고 중간 구간의 인쇄 예상색까지 비교하고 있습니다…');
+    const r=await runInverseJob(async()=>{
+      if(state.pendingCalibration)await state.calibrationQueue;
+      if(sequence!==gradientState.sequence)return null;
+      return submitInverse('gradient','/api/inverse-gradient',payload);
+    });
+    if(sequence!==gradientState.sequence||!r)return;
+    gradientState.result=r;
     gradientState.requestContext=context;gradientState.selectedVariant=gradientPreferredVariant(r);renderGradientResult();
     gradientMessage('그라데이션 역산 완료 · '+gradientVariantLabel(gradientSelectedVariant(r))+' 후보 선택');$('gradientDirection').scrollIntoView({block:'nearest',behavior:'smooth'});
-  }catch(e){if(sequence===undefined||sequence===gradientState.sequence)gradientMessage(e.message);}finally{gradientState.running=false;['calculateGradient','targetImageTool','targetImageInput','inverseMode','inverseTac','calculateInverse'].forEach(id=>$(id).disabled=false);}
+  }catch(e){if(sequence===undefined||sequence===gradientState.sequence)gradientMessage(e.message);}finally{if(sequence===gradientState.sequence)gradientState.running=false;}
 }
 function gradientText(r){
   const selected=gradientSelectedVariant(r);
@@ -144,10 +151,11 @@ function bindGradient(){
   $('targetImageInput').onchange=e=>{const file=e.target.files[0];e.target.value='';uploadTargetImage(file);};
   $('calculateGradient').onclick=runGradient;$('targetImageTool').onchange=()=>{resetInverseResult();gradientState.rect=null;gradientState.line=[];gradientResetResult();paintTargetImage();gradientMessage($('targetImageTool').value==='color'?'목표로 사용할 단색 위치를 클릭하세요.':$('targetImageTool').value==='line'?'색상 1과 색상 2 위치를 차례로 클릭하세요.':$('targetImageTool').value==='rect'?'그라데이션만 있는 부분을 드래그하세요.':'전체 그림을 분석합니다.');};
   const canvas=$('targetImageCanvas');canvas.onpointerdown=async e=>{
-    if(!gradientState.image||gradientState.running||gradientState.uploading)return;const p=gradientPosition(e),tool=$('targetImageTool').value;
-    if(tool==='rect'){gradientState.drag=[...p,...p];canvas.setPointerCapture(e.pointerId);}
+    if(!gradientState.image||gradientState.uploading)return;const p=gradientPosition(e),tool=$('targetImageTool').value;
+    if(tool==='rect'){gradientResetResult();gradientState.drag=[...p,...p];canvas.setPointerCapture(e.pointerId);}
     if(tool==='line'){if(gradientState.line.length===2)gradientState.line=[];gradientState.line.push(p);gradientResetResult();paintTargetImage();gradientMessage(gradientState.line.length===1?'2번 위치를 클릭하세요.':'두 위치가 선택됐습니다. 그라데이션 색상 계산을 누르세요.');}
     if(tool==='color'){
+      if(gradientState.running)gradientResetResult();
       resetInverseResult();
       const sequence=state.inverseSequence,asset=gradientState.asset;
       const current=()=>sequence===state.inverseSequence&&asset===gradientState.asset&&$('targetImageTool').value==='color';
@@ -163,5 +171,5 @@ function bindGradient(){
   canvas.onpointerup=()=>{if(!gradientState.drag)return;const a=gradientState.drag;gradientState.drag=null;gradientState.rect=[Math.floor(Math.min(a[0],a[2])),Math.floor(Math.min(a[1],a[3])),Math.floor(Math.max(a[0],a[2]))+1,Math.floor(Math.max(a[1],a[3]))+1];gradientResetResult();paintTargetImage();gradientMessage('영역이 선택됐습니다. 그라데이션 색상 계산을 누르세요.');};
   canvas.onpointercancel=()=>{gradientState.drag=null;paintTargetImage();};
   $('saveGradientTxt').onclick=async()=>{try{if(gradientState.result)await saveBlob(new Blob([gradientText(gradientState.result)],{type:'text/plain'}),'HARDYS_gradient_colors.txt','text/plain');}catch(e){gradientMessage(e.message);}};
-  $('saveGradientPng').onclick=async()=>{try{const record=gradientSelectedRecord();if(!record)return;const key=gradientSelectedVariant(),response=await fetch(assetURL(record.input_preview));if(!response.ok)throw Error('추천 그라데이션을 읽지 못했습니다.');await saveBlob(await response.blob(),'HARDYS_gradient_'+(key==='three_stop'?'3':'2')+'_color_input.png','image/png');}catch(e){gradientMessage(e.message);}};
+  $('saveGradientPng').onclick=async()=>{try{const record=gradientSelectedRecord();if(!record)return;const key=gradientSelectedVariant(),response=await fetch(assetURL(record.input_preview));if(!response.ok)throw Error('추천 그라데이션을 읽지 못했습니다.');const blob=await response.blob();if(record!==gradientSelectedRecord()||key!==gradientSelectedVariant())return;await saveBlob(blob,'HARDYS_gradient_'+(key==='three_stop'?'3':'2')+'_color_input.png','image/png');}catch(e){gradientMessage(e.message);}};
 }

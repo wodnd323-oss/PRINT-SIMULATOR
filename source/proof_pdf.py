@@ -1,10 +1,12 @@
 """HARDYS offline FOGRA39 PDF preview. Never writes to the input PDF."""
 import argparse,pathlib,subprocess,hashlib,json,shutil,sys,html,base64,webbrowser
+from dataclasses import dataclass
 from PIL import Image,ImageCms
 from pypdf import PdfReader
 from startup_state import REVISION
 BASE=pathlib.Path(__file__).resolve().parent
-def digest(p):return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+def digest(p):
+ with pathlib.Path(p).open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
 def find_gs():
  bundled=BASE/'runtime/ghostscript/bin/gswin64c.exe'
  if bundled.is_file():return str(bundled)
@@ -154,12 +156,27 @@ def tac_overlay(cmyk, relative):
          'pixels_over_330_percent':round(over330*100/count,3),
          'scope':'TAC after conversion to selected proof profile; not original PDF channel totals and not ICC gamut checking.'}
 
-def render(pdf,out=None,profile=None,dpi=120):
+@dataclass
+class PDFRenderPlan:
+ """One parsed document and two exact rendering stages per page."""
+ info: dict
+ source_page: object
+ proof_page: object
+ color_spaces: dict
+
+
+def prepare_render(pdf,out,profile=None,dpi=120,inspect_spaces=None):
+ # PdfReader(path) may copy the complete PDF into RAM. Keep a seekable file
+ # during metadata inspection; staged renderers retain only ICC transforms.
+ with pathlib.Path(pdf).open('rb') as stream:
+  return _prepare_render(pdf,out,profile,dpi,inspect_spaces,PdfReader(stream))
+
+
+def _prepare_render(pdf,out,profile,dpi,inspect_spaces,reader):
  pdf=pathlib.Path(pdf).resolve();before=digest(pdf)
  out=pathlib.Path(out or BASE/'new_previews'/pdf.stem).resolve();out.mkdir(parents=True,exist_ok=True)
  profile=pathlib.Path(profile or BASE/'icc/CoatedFOGRA39.icc').resolve()
  if not isinstance(dpi,int) or not 36<=dpi<=300:raise ValueError('DPI must be 36–300')
- reader=PdfReader(pdf)
  if reader.is_encrypted and not reader.decrypt(''):raise ValueError('암호가 있는 PDF는 먼저 암호를 해제해 주세요.')
  pages=len(reader.pages)
  if not 1<=pages<=50:raise ValueError('PDF는 1~50페이지여야 합니다.')
@@ -200,23 +217,26 @@ def render(pdf,out=None,profile=None,dpi=120):
  for item in object_profiles:
   if item.get('same_proof_cmyk_characterization') and item['sha256']!=digest(profile):
    warnings.append('선택한 프루프와 색 특성이 같은 객체별 CMYK ICC의 파일 표현이 다릅니다. 객체 ICC는 그대로 해석하므로 표준 PDF 프루프가 동일 CMYK 래스터의 채널 보존 결과와 다를 수 있습니다. 인쇄소 RIP에서 확인하세요.')
- command=gs_command();records=[]
+ command=gs_command()
  common=['-dSAFER','-dBATCH','-dNOPAUSE',f'-r{dpi}','-dTextAlphaBits=4','-dGraphicsAlphaBits=4','-dOverrideICC=false','-dRenderIntent=1','-dBlackPtComp=1']
- for n in range(1,pages+1):
+
+ def run(n,device,destination,output_profile,extra=(),input_defaults=None):
   page_args=[f'-dFirstPage={n}',f'-dLastPage={n}']
-  def run(device,destination,output_profile,extra=(),input_defaults=None):
-   default_args=[f'-sDefault{kind}Profile={path.resolve()}' for kind,path in (input_defaults or defaults).items()]
-   args=[*command,*common,*default_args,*page_args,f'-sDEVICE={device}',*extra,f'-sOutputICCProfile={output_profile.resolve()}',f'-sOutputFile={destination.resolve()}',str(pdf)]
-   result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=180,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-   (out/(destination.stem+'_render.log')).write_bytes(result.stdout)
-   if result.returncode or not destination.exists():raise RuntimeError(result.stdout.decode('utf8',errors='replace'))
+  default_args=[f'-sDefault{kind}Profile={path.resolve()}' for kind,path in (input_defaults or defaults).items()]
+  args=[*command,*common,*default_args,*page_args,f'-sDEVICE={device}',*extra,f'-sOutputICCProfile={output_profile.resolve()}',f'-sOutputFile={destination.resolve()}',str(pdf)]
+  result=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=180,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+  (destination.parent/(destination.stem+'_render.log')).write_bytes(result.stdout)
+  if result.returncode or not destination.exists():raise RuntimeError(result.stdout.decode('utf8',errors='replace'))
+
+ def source_page(n,out):
   # Empirical input goes directly from document colors to sRGB. No CMYK proof step.
   source=out/f'page_{n:02d}_source.png'
-  run('png16m',source,srgb_path)
+  run(n,'png16m',source,srgb_path)
   with Image.open(source) as im:im.save(source,icc_profile=srgb.tobytes())
-  records.append(source.name)
+
+ def proof_page(n,out):
   target=out/f'page_{n:02d}_CMYK.tif'
-  run('tiff32nc',target,profile,['-sCompression=lzw','-dSimulateOverprint=true'],proof_defaults)
+  run(n,'tiff32nc',target,profile,['-sCompression=lzw','-dSimulateOverprint=true'],proof_defaults)
   with Image.open(target) as im:
    im.load()
    if im.mode!='CMYK':raise ValueError(f'Expected CMYK, got {im.mode}')
@@ -228,10 +248,8 @@ def render(pdf,out=None,profile=None,dpi=120):
     relative_rgb.save(proof,icc_profile=srgb.tobytes())
     stat=tac_overlay(im,relative_rgb)
     relative_rgb.save(out/f'page_{n:02d}_TAC300.png',icc_profile=srgb.tobytes())
-   records.extend([proof.name,paper.name])
    (out/f'page_{n:02d}_ink.json').write_text(json.dumps(stat,indent=2),encoding='utf8')
   target.unlink()
- if digest(pdf)!=before:raise RuntimeError('Input hash changed')
  object_names=' / '.join(item['description'] for item in object_profiles)
  default_names={kind:ImageCms.getProfileDescription(ImageCms.getOpenProfile(str(path))).strip() for kind,path in defaults.items()}
  rgb_label='sRGB' if defaults['RGB']==srgb_path else default_names['RGB']
@@ -240,10 +258,26 @@ def render(pdf,out=None,profile=None,dpi=120):
  note=('콘텐츠에서 참조한 객체 ICC를 우선 해석. ' if object_names else '')+('내장 Output Intent 적용. ' if embedded else 'Output Intent 없음. ')
  note+='태그 없는 DeviceCMYK / DeviceRGB / DeviceGray 기본값: '+default_names['CMYK']+' / '+default_names['RGB']+' / '+default_names['Gray']+'. sRGB 직접 변환.'
  if cmyk_default_normalized:note+=' 표준 프루프에서는 색 특성이 같은 DeviceCMYK 기본 ICC를 선택한 프루프 ICC로 통일하여 CMYK 채널을 보존합니다. 사진 경로와 객체별 ICC는 변경하지 않았습니다.'
- info={'source':pdf.name,'source_sha256':before,'profile':profile.name,'profile_description':ImageCms.getProfileDescription(p).strip(),'profile_sha256':digest(profile),'source_profile_note':note,'source_profile_description':description,'source_profile_assumed':embedded is None and not object_profiles,'source_object_icc_profiles':object_profiles,'source_discovered_object_icc_profiles':discovered_profiles,'source_object_icc_usage_scope':'Profiles referenced by parsed content color operators and invoked images/forms/shadings/patterns; not proof of visible pixels or printer processing','source_object_icc_usage_complete':not usage_warnings,'source_default_profiles':default_names,'source_icc_sha256':digest(embedded) if embedded else None,'dpi':dpi,'pages':pages,'engine':'Ghostscript 9.50 bundled DLL in isolated process' if len(command)>1 else command[0],'relative':'source -> FOGRA relative colorimetric + BPC; FOGRA -> sRGB relative colorimetric, BPC off to retain simulated ink black','paper':'source -> FOGRA relative + BPC; FOGRA -> sRGB absolute colorimetric, BPC off','source_rendering':'direct source -> sRGB, relative colorimetric + BPC','overprint':'Standard CMYK proof simulates overprint. Direct RGB source does not reproduce physical overprint; inspect complex spots/transparency in printer RIP.','files':records,'input_unchanged':True,'pipeline':'source_srgb_photo_v11','warnings':warnings}
+ info={'source':pdf.name,'source_sha256':before,'profile':profile.name,'profile_description':ImageCms.getProfileDescription(p).strip(),'profile_sha256':digest(profile),'source_profile_note':note,'source_profile_description':description,'source_profile_assumed':embedded is None and not object_profiles,'source_object_icc_profiles':object_profiles,'source_discovered_object_icc_profiles':discovered_profiles,'source_object_icc_usage_scope':'Profiles referenced by parsed content color operators and invoked images/forms/shadings/patterns; not proof of visible pixels or printer processing','source_object_icc_usage_complete':not usage_warnings,'source_default_profiles':default_names,'source_icc_sha256':digest(embedded) if embedded else None,'dpi':dpi,'pages':pages,'engine':'Ghostscript 9.50 bundled DLL in isolated process' if len(command)>1 else command[0],'relative':'source -> FOGRA relative colorimetric + BPC; FOGRA -> sRGB relative colorimetric, BPC off to retain simulated ink black','paper':'source -> FOGRA relative + BPC; FOGRA -> sRGB absolute colorimetric, BPC off','source_rendering':'direct source -> sRGB, relative colorimetric + BPC','overprint':'Standard CMYK proof simulates overprint. Direct RGB source does not reproduce physical overprint; inspect complex spots/transparency in printer RIP.','files':[f'page_{n:02d}_{role}.png' for n in range(1,pages+1) for role in ('source','relative','paper')],'input_unchanged':True,'pipeline':'source_srgb_photo_v11','warnings':warnings}
  info['cmyk_preservation']={'device_cmyk_default_normalized':cmyk_default_normalized,'scope':'standard proof DeviceCMYK default only; source/photo rendering and explicit object ICC unchanged','standard_default_cmyk_sha256':digest(proof_defaults['CMYK']),'pdf_rewritten':False,'object_profiles_rewritten':False}
  info['render_revision']=REVISION
- (out/'preview_info.json').write_text(json.dumps(info,ensure_ascii=False,indent=2),encoding='utf8');build_result_view(out,info)
+ return PDFRenderPlan(info,source_page,proof_page,inspect_spaces(reader) if inspect_spaces else {})
+
+
+def finish_render(pdf,out,info):
+ if digest(pdf)!=info['source_sha256']:raise RuntimeError('Input hash changed')
+ (out/'preview_info.json').write_text(json.dumps(info,ensure_ascii=False,indent=2),encoding='utf8')
+ build_result_view(out,info)
+
+
+def render(pdf,out=None,profile=None,dpi=120):
+ pdf=pathlib.Path(pdf).resolve()
+ out=pathlib.Path(out or BASE/'new_previews'/pdf.stem).resolve()
+ plan=prepare_render(pdf,out,profile,dpi)
+ for n in range(1,plan.info['pages']+1):
+  plan.source_page(n,out)
+  plan.proof_page(n,out)
+ finish_render(pdf,out,plan.info)
  return out
 if __name__=='__main__':
  ap=argparse.ArgumentParser();ap.add_argument('pdf',nargs='?');ap.add_argument('--out');ap.add_argument('--profile');ap.add_argument('--dpi',type=int,default=120);ap.add_argument('--open',action='store_true');a=ap.parse_args()
