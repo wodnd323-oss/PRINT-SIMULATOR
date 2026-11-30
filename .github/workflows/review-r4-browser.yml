@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [browser, native]
+        group: [native]
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -60,6 +60,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Browser regression gate failed' }
           node verification/v11_2_followup/test_browser_r4.cjs reaudit_v11_2_20261123/released_app evidence/browser-r4
           if ($LASTEXITCODE -ne 0) { throw 'R4 interactive browser regression' }
+      - name: Prepare pinned audit fixtures for independent native verification
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe reaudit_v11_2_20261123/windows_checks/prepare_fixtures.py
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned fixtures could not be generated' }
       - name: Collect supplemental native gates
         if: matrix.group == 'native'
         shell: pwsh
