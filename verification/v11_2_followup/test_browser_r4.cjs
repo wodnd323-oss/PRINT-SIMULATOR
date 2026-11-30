@@ -18,6 +18,8 @@ const pdfName = 'r4-pages-' + localLogId + '.pdf';
 const report = { passed: [], all_pass: false };
 fs.mkdirSync(evidence, { recursive: true });
 
+const milliseconds = () => Math.round(performance.now());
+
 function makeFixtures() {
   const fixture = [
     "import sys, pathlib",
@@ -40,11 +42,11 @@ function makeFixtures() {
 }
 
 async function until(check, title, deadline = timeout, gap = 75) {
-  const start = Date.now();
+  const start = milliseconds();
   for (;;) {
     const value = await check();
     if (value) return value;
-    if (Date.now() - start > deadline) throw Error('Timed out waiting for ' + title);
+    if (milliseconds() - start > deadline) throw Error('Timed out waiting for ' + title);
     await new Promise(resolve => setTimeout(resolve, gap));
   }
 }
@@ -91,7 +93,7 @@ async function cancelSingle(page, url) {
     const id = await first.json();
     assert(id.job && id.cancel_key);
     await jobStatus(page, url, id.job, false);
-    const started = Date.now();
+    const started = milliseconds();
     const cancelledRequest = page.waitForResponse(response => routeIs(response, '/api/cancel-inverse') &&
       response.request().postDataJSON().job === id.job);
     const finalRequest = page.waitForResponse(response => routeIs(response, '/api/inverse') &&
@@ -102,17 +104,17 @@ async function cancelSingle(page, url) {
     const old = await jobStatus(page, url, id.job);
     assert.equal(old.status, 'cancelled');
     assert.equal(old.result, undefined);
-    const cancellationMs = Date.now() - started;
+    const cancellationMs = milliseconds() - started;
     await page.waitForFunction(() => !document.querySelector('#inverseResult').hidden &&
       document.querySelector('#inverseTargetValue').textContent.toUpperCase() === '#D2DCE6');
-    const finalVisibleMs = Date.now() - started;
+    const finalVisibleMs = milliseconds() - started;
     const shown = await page.evaluate(() => state.inverse);
     assert.deepEqual(shown.target_rgb, [210, 220, 230]);
     assert.equal(calls.length, 2);
     page.off('response', observe);
-    const standaloneStart = Date.now();
+    const standaloneStart = milliseconds();
     const expected = await standalone(page, url, '/api/inverse', last.request().postDataJSON());
-    const standaloneMs = Date.now() - standaloneStart;
+    const standaloneMs = milliseconds() - standaloneStart;
     assert.deepEqual(shown, expected);
     report.passed.push({ flow: 'supersede running single-color inverse', submissions: 2,
       old_terminal: old.status, final_equals_standalone: true, cancel_and_schedule_ms: cancellationMs,
@@ -157,7 +159,7 @@ async function cancelGradient(page, url) {
   const id = await first.json();
   assert(id.job && id.cancel_key);
   await jobStatus(page, url, id.job, false);
-  const t0 = Date.now();
+  const t0 = milliseconds();
   const [cancel] = await Promise.all([
     page.waitForResponse(r => routeIs(r, '/api/cancel-inverse') && r.request().postDataJSON().job === id.job),
     page.locator('#targetImageTool').selectOption('color')
@@ -166,24 +168,24 @@ async function cancelGradient(page, url) {
   const old = await jobStatus(page, url, id.job);
   assert.equal(old.status, 'cancelled');
   assert.equal(old.result, undefined);
-  const cancelledMs = Date.now() - t0;
+  const cancelledMs = milliseconds() - t0;
   assert.deepEqual(gradientExports(), before);
   assert(await page.locator('#gradientResult').isHidden());
   await page.locator('#targetImageTool').selectOption('auto');
-  const finalStart = Date.now();
+  const finalStart = milliseconds();
   const [last] = await Promise.all([
     page.waitForResponse(r => routeIs(r, '/api/inverse-gradient')),
     page.locator('#calculateGradient').click()
   ]);
   await page.waitForFunction(() => gradientState.result && !gradientState.running && !document.querySelector('#gradientResult').hidden);
-  const finalVisibleMs = Date.now() - finalStart;
+  const finalVisibleMs = milliseconds() - finalStart;
   const shown = await page.evaluate(() => gradientState.result);
   const files = [shown.target_preview, shown.two_stop.input_preview, shown.two_stop.predicted_preview];
   if (shown.three_stop) files.push(shown.three_stop.input_preview, shown.three_stop.predicted_preview);
   const digests = pixelHashes(files);
-  const standaloneStart = Date.now();
+  const standaloneStart = milliseconds();
   const expected = await standalone(page, url, '/api/inverse-gradient', last.request().postDataJSON());
-  const standaloneMs = Date.now() - standaloneStart;
+  const standaloneMs = milliseconds() - standaloneStart;
   assert.deepEqual(shown, expected);
   assert.deepEqual(pixelHashes(files), digests);
   await page.locator('#closeInverse').click();
@@ -202,7 +204,7 @@ async function pdfStatus(page, url, id) {
 
 async function progressivePdf(page, url) {
   await page.locator('#viewSelect').selectOption('paper');
-  const importStart = Date.now();
+  const importStart = milliseconds();
   const [start] = await Promise.all([
     page.waitForResponse(r => routeIs(r, '/api/pdf') && new URL(r.url()).searchParams.get('progressive') === '1'),
     page.locator('#pdfInput').setInputFiles(path.join(evidence, pdfName))
@@ -211,9 +213,9 @@ async function progressivePdf(page, url) {
   await page.waitForFunction(n => {
     const shown = document.querySelector('#beforeImage');
     return state.current?.pages?.length === n && state.page === 0 && shown.complete && shown.naturalWidth > 0 &&
-      !shown.hidden && !!state.current.pages[0].source && decodeURIComponent(new URL(shown.src).pathname).endsWith('/' + state.current.pages[0].source);
+      !shown.hidden && shown.getBoundingClientRect().width > 0 && !!state.current.pages[0].source && decodeURIComponent(new URL(shown.src).pathname).endsWith('/' + state.current.pages[0].source);
   }, pages);
-  const firstSourceMs = Date.now() - importStart;
+  const firstSourceMs = milliseconds() - importStart;
   const id = await page.evaluate(() => state.current.id);
   const initial = await pdfStatus(page, url, id);
   assert.equal(initial.progressive.complete, false);
@@ -228,7 +230,13 @@ async function progressivePdf(page, url) {
       };
     }), { once: true });
   });
-  const pageChange = Date.now();
+  const pageChange = milliseconds();
+  const selectedSource = page.waitForFunction(n => {
+    const image = document.querySelector('#beforeImage');
+    const asset = state.current?.pages[n-1]?.source;
+    return state.page === n-1 && asset && !image.hidden && image.complete && image.naturalWidth > 0 &&
+      image.getBoundingClientRect().width > 0 && decodeURIComponent(new URL(image.src).pathname).endsWith('/' + asset);
+  }, pages).then(() => milliseconds() - pageChange);
   const [priority] = await Promise.all([
     page.waitForResponse(r => routeIs(r, '/api/pdf-priority') && r.request().postDataJSON().page === pages),
     page.locator('#pageSelect').selectOption(String(pages - 1))
@@ -243,14 +251,15 @@ async function progressivePdf(page, url) {
   }, 'selected far page FOGRA39 proof');
   assert.equal(selected.progressive.complete, false);
   assert(selected.pages.slice(1, -1).some(p => !p.relative), 'last selected proof must finish before all intermediate proofs');
+  const selectedSourceMs = await selectedSource;
   const proof = selected.pages[pages - 1].relative;
   await page.waitForFunction(asset => {
     const after = document.querySelector('#afterImage');
-    return !after.hidden && after.complete && after.naturalWidth && state.displayOutput?.path === asset &&
+    return !after.hidden && after.complete && after.naturalWidth && after.getBoundingClientRect().width > 0 && state.displayOutput?.path === asset &&
       decodeURIComponent(new URL(after.src).pathname).endsWith('/' + asset) && !document.querySelector('#savePng').disabled &&
       !document.querySelector('#openPng').disabled;
   }, proof);
-  const selectedProofMs = Date.now() - pageChange;
+  const selectedProofMs = milliseconds() - pageChange;
   const partial = await pdfStatus(page, url, id);
   assert.equal(partial.progressive.complete, false);
   await page.locator('#viewerZoomIn').click();
@@ -280,13 +289,13 @@ async function progressivePdf(page, url) {
     const row = await pdfStatus(page, url, id);
     return row.progressive.complete && row;
   }, 'all PDF pages');
-  const allReadyMs = Date.now() - importStart;
+  const allReadyMs = milliseconds() - importStart;
   assert.equal(completed.progressive.ready_pages, pages);
   assert(completed.pages.every(p => p.source && p.relative && p.TAC300));
   assert.equal(await page.locator('#pageSelect').inputValue(), String(pages - 1));
   report.passed.push({ flow: 'real progressive multi-page PDF', page_count: pages, initial_ready: initial.progressive.ready_pages,
     selected_page: pages, ready_at_selected_proof: selected.progressive.ready_pages, ready_at_export: endOfExport.progressive.ready_pages,
-    initial_file_to_visible_source_ms: firstSourceMs, selection_to_visible_proof_ms: selectedProofMs,
+    initial_file_to_visible_source_ms: firstSourceMs, selection_to_visible_source_ms: selectedSourceMs, selection_to_visible_proof_ms: selectedProofMs,
     file_to_all_pages_complete_ms: allReadyMs, first_source_to_all_pages_ms: allReadyMs - firstSourceMs,
     completed_ready: completed.progressive.ready_pages, gated_old_images_and_export: true, zoom_pan_fit: true, exported_exact_proof: true });
   return id;
