@@ -3,7 +3,7 @@ import hashlib,json,os,pathlib,re,tempfile,time
 APP=pathlib.Path(__file__).resolve().parent
 STATE=APP/'state'
 BUILD=11
-REVISION="11.2"
+REVISION="11.2-followup-20261130-r4"
 ROOT_ID=hashlib.sha256(str(APP).casefold().encode()).hexdigest()[:20]
 
 def atomic_json(path,value):
@@ -33,7 +33,9 @@ def publish(startup_id,phase,**details):
     return record
 
 def read_status(startup_id):
-    try:return json.loads(status_path(startup_id).read_text('utf8'))
+    try:
+        record = json.loads(status_path(startup_id).read_text('utf8'))
+        return record if isinstance(record, dict) else {}
     except (OSError,ValueError):return {}
 
 def publish_active(record):

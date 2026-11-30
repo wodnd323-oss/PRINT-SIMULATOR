@@ -1,0 +1,239 @@
+name: HARDYS R4 local performance, responsive UI and Windows regression checks
+on:
+  push:
+    branches: [fix/v11.2-eight-regressions-20261130]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download and verify baseline V11.2
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads | Out-Null
+          gh release download v11.2 --repo wodnd323-oss/PRINT-SIMULATOR --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir downloads
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline download failed' }
+          $zip = 'downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Baseline hash mismatch' }
+          Expand-Archive $zip downloads/base
+          Move-Item downloads/base/HARDYS_PrintSimulator_v11_2 reaudit_v11_2_20261123/released_app
+      - name: Reproduce all eight findings on unchanged V11.2
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe reaudit_v11_2_20261123/windows_checks/run_focused_audit.py
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline audit did not complete' }
+          New-Item -ItemType Directory -Force evidence/before | Out-Null
+          Copy-Item reaudit_v11_2_20261123/windows_checks/results evidence/before/windows -Recurse
+          Copy-Item reaudit_v11_2_20261123/ui_contracts/ui_state_results.json evidence/before/
+          Copy-Item reaudit_v11_2_20261123/inverse_geometry/*.json evidence/before/
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe verification/v11_2_followup/assert_baseline.py
+          if ($LASTEXITCODE -ne 0) { throw 'Expected baseline findings were not reproduced' }
+      - name: Build candidate ZIP and verify patch equivalence and user data preservation
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
+          Move-Item reaudit_v11_2_20261123/released_app downloads/baseline_app
+          Expand-Archive candidate/HARDYS_PrintSimulator_v11_2_Followup_20261130_R4_Full_Install.zip downloads/candidate
+          Move-Item downloads/candidate/HARDYS_PrintSimulator_v11_2_Followup_R4 reaudit_v11_2_20261123/released_app
+      - name: Rebuild the pinned previous candidate for side-by-side checks
+        shell: pwsh
+        run: |
+          git worktree add --detach downloads/r1-source a87c6939ed93bedb5f869090c499f038417a6a74
+          if ($LASTEXITCODE -ne 0) { throw 'Previous revision unavailable' }
+          & downloads/baseline_app/runtime/python/python.exe downloads/r1-source/packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out downloads/r1-zip
+          if ($LASTEXITCODE -ne 0) { throw 'Previous candidate build failed' }
+          Expand-Archive downloads/r1-zip/HARDYS_PrintSimulator_v11_2_Followup_20261130_Full_Install.zip downloads/r1
+          $r1 = 'downloads/r1/HARDYS_PrintSimulator_v11_2_Followup'
+          New-Item -ItemType Directory -Force evidence/r1 | Out-Null
+          Copy-Item downloads/r1-zip/BUILD_VERIFICATION.json evidence/r1/build.json
+          & "$r1/runtime/python/python.exe" verification/v11_2_followup/test_model_review.py $r1 --before
+          if ($LASTEXITCODE -ne 0) { throw 'Prior model edge cases did not reproduce' }
+          & "$r1/runtime/python/python.exe" verification/v11_2_followup/test_gradient_review.py --app $r1 --expect-before
+          if ($LASTEXITCODE -ne 0) { throw 'Prior gradient edge cases did not reproduce' }
+          & "$r1/runtime/python/python.exe" verification/v11_2_followup/test_proof_review.py --app $r1 --fixtures reaudit_v11_2_20261123/proof_inputs/inputs --out evidence/r1/proof-review --expect-old
+          if ($LASTEXITCODE -ne 0) { throw 'Prior ICC edge cases did not reproduce' }
+      - name: Restore the exact R3 reference and verify upgrade to R4
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path reaudit_v11_2_20261123/released_app).Path
+          $python = "$app/runtime/python/python.exe"
+          git worktree add --detach downloads/r3-source f471ccb501ba800ab64c648012e6d17712074d3a
+          if ($LASTEXITCODE -ne 0) { throw 'R3 source unavailable' }
+          & $python downloads/r3-source/packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out downloads/r3-zip
+          if ($LASTEXITCODE -ne 0) { throw 'R3 rebuild failed' }
+          $r3zip = (Get-Item downloads/r3-zip/*_Full_Install.zip).FullName
+          $r4zip = (Get-Item candidate/*_Full_Install.zip).FullName
+          $update = (Get-Item candidate/*_Update.zip).FullName
+          & $python verification/v11_2_followup/test_r4_update.py --revision R3 --base $r3zip --full $r4zip --patch $update --out evidence/after/r3_upgrade.json
+          if ($LASTEXITCODE -ne 0) { throw 'R3 update differs from full R4' }
+          Expand-Archive $r3zip downloads/r3
+      - name: Test interruptible computation, progressive PDF and local diagnostics
+        shell: pwsh
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          $app = (Resolve-Path reaudit_v11_2_20261123/released_app).Path
+          $r3 = (Resolve-Path downloads/r3/HARDYS_PrintSimulator_v11_2_Followup_R3).Path
+          $python = "$app/runtime/python/python.exe"
+          & "$r3/runtime/python/python.exe" verification/v11_2_followup/test_r3_equivalence.py --app $r3 --out evidence/r3/equivalence.json
+          if ($LASTEXITCODE -ne 0) { throw 'R3 equivalence reference failed' }
+          & $python verification/v11_2_followup/test_r3_equivalence.py --app $app --out evidence/after/r4_equivalence.json --compare evidence/r3/equivalence.json
+          if ($LASTEXITCODE -ne 0) { throw 'R4 differs from R3 on reference workflows' }
+          & $python verification/v11_2_followup/test_r4_cancel.py --app $app --baseline $r3 --out evidence/after/r4_cancel.json
+          if ($LASTEXITCODE -ne 0) { throw 'Inverse supersession regression' }
+          & $python verification/v11_2_followup/test_r4_perf.py --app $app --out evidence/after/r4_performance.json
+          if ($LASTEXITCODE -ne 0) { throw 'User performance check failed' }
+          & $python verification/v11_2_followup/test_r4_pdf.py --app $app --before $r3 --out evidence/after/r4_pdf.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify update from R2 and compare optimized outputs with the exact R2 product
+        shell: pwsh
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          $app = (Resolve-Path reaudit_v11_2_20261123/released_app).Path
+          $python = "$app/runtime/python/python.exe"
+          git worktree add --detach downloads/r2-source d0693e997ca4678d30e6ba1d08691c7a28e9463f
+          if ($LASTEXITCODE -ne 0) { throw 'R2 source unavailable' }
+          & $python downloads/r2-source/packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out downloads/r2-zip
+          if ($LASTEXITCODE -ne 0) { throw 'R2 build failed' }
+          $r2zip = (Get-Item downloads/r2-zip/*_Full_Install.zip).FullName
+          $r4zip = (Get-Item candidate/*_Full_Install.zip).FullName
+          $update = (Get-Item candidate/*_Update.zip).FullName
+          & $python verification/v11_2_followup/test_r4_update.py --revision R2 --base $r2zip --full $r4zip --patch $update --out evidence/after/r2_upgrade.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 patch parity failed' }
+          Expand-Archive $r2zip downloads/r2
+          $r2 = (Resolve-Path downloads/r2/HARDYS_PrintSimulator_v11_2_Followup_R2).Path
+          $r2python = "$r2/runtime/python/python.exe"
+          & $r2python verification/v11_2_followup/test_r3_equivalence.py --app $r2 --out evidence/r2/equivalence.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 reference collection failed' }
+          & $python verification/v11_2_followup/test_r3_equivalence.py --app $app --out evidence/after/equivalence.json --compare evidence/r2/equivalence.json
+          if ($LASTEXITCODE -ne 0) { throw 'R3 output parity failed' }
+          & $r2python verification/v11_2_followup/test_r3_inverse.py --app $r2 --out evidence/r2/inverse.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 inverse measurement failed' }
+          & $python verification/v11_2_followup/test_r3_inverse.py --app $app --out evidence/after/r3_inverse.json --compare evidence/r2/inverse.json
+          if ($LASTEXITCODE -ne 0) { throw 'Inverse search or pixel-level equivalence failed' }
+          & $python verification/v11_2_followup/test_r3_photo.py --app $app --before $r2 --out evidence/after/r3_image_proof.json
+          if ($LASTEXITCODE -ne 0) { throw 'PNG/JPEG proof equivalence failed' }
+          & $r2python verification/v11_2_followup/test_r3_preview.py --app $r2 --out evidence/r2/preview_strength.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 preview timings failed' }
+          & $python verification/v11_2_followup/test_r3_preview.py --app $app --out evidence/after/preview_strength.json --compare evidence/r2/preview_strength.json
+          if ($LASTEXITCODE -ne 0) { throw 'Preview cache or output equivalence failed' }
+      - name: Test the extracted candidate using its bundled Windows Python and Ghostscript
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe verification/v11_2_followup/verify_candidate.py --audit reaudit_v11_2_20261123 --out evidence/after
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate regression gate failed' }
+      - name: Exercise launcher, proof engine, file import and model math from the new ZIP
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path reaudit_v11_2_20261123/released_app).Path
+          $python = "$app/runtime/python/python.exe"
+          & $python verification/v11_2_followup/test_launch_review.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Startup or UI asset verification failed' }
+          & $python "$app/verification_sources/verify_release_v11_2.py" --review-r4 --output evidence/after/native_r4.json
+          if ($LASTEXITCODE -ne 0) { Get-Content evidence/after/native_r4.json; throw 'Native proof gate failed' }
+          & $python "$app/verification_sources/verify_math_v11.py" $app
+          if ($LASTEXITCODE -ne 0) { throw 'Forward/inverse math regression' }
+          Copy-Item "$app/state/verification_math_v11.json" evidence/after/
+          & $python verification/v11_2_followup/test_case7_review.py --app $app --out evidence/after/case7.json
+          if ($LASTEXITCODE -ne 0) { throw 'Original delivered-PDF/photo validation failed' }
+          & $python verification/v11_2_followup/test_model_review.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Model boundaries regression' }
+          & $python verification/v11_2_followup/test_proof_review.py --app $app --fixtures reaudit_v11_2_20261123/proof_inputs/inputs --out evidence/after/proof-review
+          if ($LASTEXITCODE -ne 0) { throw 'ICC provenance or precision regression' }
+          & $python verification/v11_2_followup/test_backend_review.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Backend regression' }
+          $oldApp = (Resolve-Path downloads/r2/HARDYS_PrintSimulator_v11_2_Followup_R2).Path
+          & "$oldApp/runtime/python/python.exe" verification/v11_2_followup/benchmark_model_review.py $oldApp evidence/r2/model_perf.json
+          if ($LASTEXITCODE -ne 0) { throw 'R2 performance baseline failed' }
+          & $python verification/v11_2_followup/benchmark_model_review.py $app evidence/after/model_perf.json --compare evidence/r2/model_perf.json
+          if ($LASTEXITCODE -ne 0) { throw 'Photo performance or equivalence check failed' }
+          & $python verification/v11_2_followup/test_gradient_review.py --app $app
+          if ($LASTEXITCODE -ne 0) { throw 'Gradient boundaries regression' }
+          foreach ($count in 13,128) {
+            & "$oldApp/runtime/python/python.exe" verification/v11_2_followup/test_gradient_review.py --app $oldApp --benchmark $count --receipt "evidence/r2/gradient-$count.json"
+            if ($LASTEXITCODE -ne 0) { throw "R2 gradient benchmark failed ($count)" }
+            & $python verification/v11_2_followup/test_gradient_review.py --app $app --benchmark $count --receipt "evidence/after/gradient-$count.json" --compare "evidence/r2/gradient-$count.json"
+            if ($LASTEXITCODE -ne 0) { throw "Gradient benchmark/equivalence check failed ($count)" }
+          }
+      - name: Install Chromium for actual UI interactions
+        shell: pwsh
+        run: |
+          npm install --prefix verification/v11_2_followup --no-save playwright@1.58.2
+          if ($LASTEXITCODE -ne 0) { throw 'Playwright install failed' }
+          & verification/v11_2_followup/node_modules/.bin/playwright.cmd install chromium
+          if ($LASTEXITCODE -ne 0) { throw 'Chromium install failed' }
+      - name: Exercise real browser and bundled Windows server
+        shell: pwsh
+        run: |
+          node verification/v11_2_followup/test_browser.cjs reaudit_v11_2_20261123/released_app evidence/browser
+          if ($LASTEXITCODE -ne 0) { throw 'Browser regression gate failed' }
+          node verification/v11_2_followup/test_browser_r4.cjs reaudit_v11_2_20261123/released_app evidence/browser-r4
+          if ($LASTEXITCODE -ne 0) { throw 'R4 interactive browser regression' }
+      - name: Save dated source work and readable instructions
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force candidate | Out-Null
+          git archive --format=zip --output=candidate/HARDYS_Source_Work_20261130_R4.zip HEAD source packaging verification reaudit_v11_2_20261123 .github
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive failed' }
+          Copy-Item source/web/followup_20261130_r4.html candidate/HARDYS_Followup_20261130_R4_KO.html
+      - name: Publish a small download for existing V11.2 installations
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardys-r4-update-${{ github.run_id }}-${{ github.run_attempt }}
+          compression-level: 0
+          retention-days: 90
+          path: |
+            candidate/*_Update.zip
+            candidate/*_KO.html
+            candidate/SHA256SUMS
+      - name: Publish the full installer and Korean instructions
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardys-r4-full-install-${{ github.run_id }}-${{ github.run_attempt }}
+          compression-level: 0
+          retention-days: 90
+          path: |
+            candidate/*_Full_Install.zip
+            candidate/*_KO.html
+            candidate/SHA256SUMS
+      - name: Preserve verified archives and evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardys-r4-${{ github.run_id }}-${{ github.run_attempt }}
+          compression-level: 0
+          retention-days: 90
+          path: |
+            candidate/
+            evidence/
+            verification/v11_2_followup/ui_state_results.json
+            reaudit_v11_2_20261123/inverse_geometry/*.json
+            reaudit_v11_2_20261123/inverse_geometry/*.png
+            reaudit_v11_2_20261123/inverse_geometry/runtime/exports/
+      - name: Save diagnostics for an unsuccessful verification
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardys-r4-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            evidence/
+            verification/v11_2_followup/ui_state_results.json

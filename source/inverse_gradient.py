@@ -1,9 +1,9 @@
 """Read a target gradient and jointly fit printable RGB gradient stops."""
-import hashlib,json,math,pathlib
+import filecmp,hashlib,json,math,pathlib,itertools,tempfile
 import numpy as np
 from PIL import Image,ImageCms
-from color_model import PhotoModel,SRGB,rgb_to_lab,save_srgb
-from inverse_color import inverse_color,_image
+from color_model import rgb_to_lab,save_srgb
+from inverse_color import inverse_color,ink_code_limit
 from proof_rgb_image import read_image_srgb
 from reference_support import reference_support
 BASE=pathlib.Path(__file__).resolve().parent
@@ -12,23 +12,73 @@ def _curve(stops,positions):
     stops=np.asarray(stops,dtype=float);knots=np.linspace(0,1,len(stops))
     return np.stack([np.interp(positions,knots,stops[:,c]) for c in range(3)],axis=-1)
 
-def _quantized_ramp(stops):
-    """Enumerate 8-bit RGB states, including half-code transition boundaries.
+def _sample_stop_curves(candidates):
+    # The 33 sample positions and the two/three equally spaced stops are dyadic.
+    # This is np.interp's same slope and offset at every sample, before np.rint.
+    count = candidates.shape[1]
+    numerator = np.arange(33) * (count - 1)
+    left = np.minimum(numerator // 32, count - 2)
+    fraction = (numerator / 32 - left)[None, :, None]
+    values = candidates.astype(np.int16)
+    start = values[:, left]
+    return np.rint(start + (values[:, left + 1] - start) * fraction)
 
-    Fixed-distance samples can skip short-lived combinations of channel codes.
-    The path is piecewise constant after rounding; its transitions occur at
-    each channel's half-integer crossings. Boundary neighbours conservatively
-    include floating-point interpolation/tie-rounding variants.
-    """
-    stops=np.asarray(stops,dtype=int);segments=[]
-    for a,b in zip(stops[:-1],stops[1:]):
-        delta=b-a;cuts=[0.,1.]
-        for c in range(3):
-            if delta[c]:cuts.extend(((np.arange(min(a[c],b[c]),max(a[c],b[c]))+.5-a[c])/delta[c]).tolist())
-        cuts=np.unique(cuts)
-        positions=np.r_[cuts,(cuts[:-1]+cuts[1:])/2,np.clip(cuts-1e-12,0,1),np.clip(cuts+1e-12,0,1)]
-        segments.append(np.rint(a+positions[:,None]*delta).astype(int))
-    return np.unique(np.vstack(segments),axis=0)
+
+def _gradient_directions(count):
+    axes = np.eye(count * 3, dtype=int)
+    channels = np.tile(np.eye(3, dtype=int), (1, count))
+    return np.vstack((np.zeros(count * 3, dtype=int), axes, -axes, channels, -channels))
+
+
+def _rgb_codes(rgb):
+    """Pack RGB rows so NumPy can sort integer keys without sorting 3 columns."""
+    r, g, b = np.asarray(rgb, dtype=np.int32).reshape(-1, 3).T
+    return (r << 16) | (g << 8) | b
+
+
+def _quantized_ramp(stops):
+    """Enumerate rounded interval colors and every coincident half-code tie."""
+    stops = np.asarray(stops, dtype=int)
+    states = []
+    for start, end in zip(stops[:-1], stops[1:]):
+        delta = end - start
+        cuts = [0., 1.]
+        for channel in np.flatnonzero(delta):
+            lo, hi = sorted((start[channel], end[channel]))
+            cuts.extend((np.arange(lo, hi) + .5 - start[channel]) / delta[channel])
+        cuts = np.unique(cuts)
+        mids = (cuts[:-1] + cuts[1:]) / 2
+        states.append(_rgb_codes(np.rint(start + mids[:, None] * delta)))
+
+        values = start + cuts[:, None] * delta
+        floor = np.floor(values)
+        ties = np.abs(values - floor - .5) < 1e-9
+        lower = np.where(ties, floor, np.rint(values)).astype(int)
+        upper = lower + ties
+        states.extend((_rgb_codes(lower), _rgb_codes(upper)))
+        # At a simultaneous transition each tied channel may round either way.
+        mixed = ties.sum(axis=1) >= 2
+        if mixed.any():
+            lower, upper = lower[mixed], upper[mixed]
+            for choice in itertools.product((False, True), repeat=3):
+                states.append(_rgb_codes(np.where(choice, upper, lower)))
+    codes = np.unique(np.concatenate(states))
+    return np.stack((codes >> 16, (codes >> 8) & 255, codes & 255), axis=-1)
+
+
+def _preview_size(width, height):
+    """Keep the sampled rectangle's proportions within the preview pixel budget."""
+    budget = 700 * 300
+    if width * height <= budget:
+        return width, height
+    short, long = sorted((width, height))
+    scale = math.sqrt(budget / (width * height))
+    # A one-dimensional stripe must retain its short-axis detail. When
+    # keeping those rows would exceed the budget, reduce the long axis.
+    short_out = max(min(short, 33), round(short * scale))
+    long_out = min(long, round(long * short_out / short), budget // short_out)
+    return (long_out, short_out) if width >= height else (short_out, long_out)
+
 
 def _analyze(filename,payload):
     im,_=read_image_srgb(filename)
@@ -37,13 +87,15 @@ def _analyze(filename,payload):
     if line is not None:
         p=np.asarray(line,dtype=float)
         if p.shape!=(2,2) or not np.isfinite(p).all() or np.linalg.norm(p[1]-p[0])<4:raise ValueError('그라데이션의 서로 떨어진 두 위치를 선택해 주세요.')
-        if (p[:,0]<0).any() or (p[:,0]>=w).any() or (p[:,1]<0).any() or (p[:,1]>=h).any():raise ValueError('선택 위치가 이미지 밖에 있습니다.')
+        if (p[:,0]<0).any() or (p[:,0]>w-1).any() or (p[:,1]<0).any() or (p[:,1]>h-1).any():raise ValueError('선택 위치가 이미지 밖에 있습니다.')
         colors=[]
         for t in np.linspace(0,1,33):
             x,y=np.rint(p[0]*(1-t)+p[1]*t).astype(int)
             patch=np.asarray(im.crop((max(0,x-2),max(0,y-2),min(w,x+3),min(h,y+3)))).reshape(-1,3)
             colors.append(np.median(patch,axis=0))
-        target=np.rint(colors).astype(int);axis=np.array([1.,0.]);preview=Image.fromarray(np.tile(_curve(target,np.linspace(0,1,700)).astype(np.uint8)[None,:,:],(180,1,1)))
+        target=np.rint(colors).astype(int);axis=np.array([1.,0.])
+        stripe=np.rint(_curve(target,np.linspace(0,1,700))).astype(np.uint8)
+        preview=Image.fromarray(np.tile(stripe[None,:,:],(180,1,1)))
         info={'selection':'line','start_label':'선택한 1번 위치','end_label':'선택한 2번 위치','direction':'선택한 1번 → 2번 위치','style':'선택한 두 위치의 방향','css_angle':None,'source_points':p.tolist(),'spatial_residual_delta_e76':0}
         dx,dy=p[1]-p[0]
         info.update(geometry)
@@ -56,7 +108,11 @@ def _analyze(filename,payload):
         x0,x1=sorted([int(values[0]),int(values[2])]);y0,y1=sorted([int(values[1]),int(values[3])])
         if not(0<=x0<x1<=w and 0<=y0<y1<=h) or x1-x0<4 or y1-y0<4:raise ValueError('이미지 안에서 조금 더 넓은 영역을 선택해 주세요.')
         bounds=[x0,y0,x1,y1]
-    crop=im.crop(tuple(bounds));thumb=crop.copy();thumb.thumbnail((180,180))
+    crop = im if bounds == [0,0,w,h] else im.crop(tuple(bounds))
+    if crop is not im:
+        im.close()
+    # Sample each axis independently: never average a short axis into one row.
+    thumb=crop.resize((min(crop.width,180),min(crop.height,180)),Image.Resampling.BOX)
     a=np.asarray(thumb,dtype=float);hh,ww=a.shape[:2]
     yy,xx=np.meshgrid(np.linspace(0,1,hh),np.linspace(0,1,ww),indexing='ij')
     coordinates=np.stack([np.ones_like(xx),xx,yy],axis=-1).reshape(-1,3);pixels=a.reshape(-1,3)
@@ -121,69 +177,163 @@ def _analyze(filename,payload):
     info={'selection':'rect' if rect is not None else 'auto','rect':bounds,'start_label':start,'end_label':end,'direction':start+' → '+end,'style':style,'css_angle':round(angle,1),'orientation_method':orientation_method,'spatial_residual_delta_e76':round(residual,2),'flat_image':bool(np.max(np.std(pixels,axis=0))<=1)}
     info.update(geometry)
     info['rect_coordinate_convention']='left, top inclusive; right, bottom exclusive'
-    preview=crop.copy();preview.thumbnail((700,300))
+    size = _preview_size(*crop.size)
+    preview = crop if size == crop.size else crop.resize(size, Image.Resampling.BOX)
+    info['preview_size'] = list(size)
+    info['preview_sampling'] = 'aspect-preserving within pixel budget; at least 33 short-axis samples or original short axis if smaller'
     return target,axis,preview,info
 
-def inverse_gradient(filename,payload,document):
+def publish_gradient(stage, destination, begin_publish):
+    """Expose only a fully validated set; keep previously returned paths intact."""
+    files = sorted(stage.iterdir())
+    signatures = {}
+
+    def image_signature(image):
+        # LittleCMS stamps the creation time into each session's sRGB profile.
+        # Compare the RGB pixels and every other profile byte and PNG metadata field.
+        image.load()
+        metadata = image.info.copy()
+        profile = metadata.pop('icc_profile', b'') or b''
+        profile = profile[:24] + profile[36:] if len(profile) >= 128 else profile
+        header = repr((image.mode, image.size, sorted(metadata.items()))).encode('utf8')
+        return (hashlib.sha256(header).digest() + hashlib.sha256(profile).digest()
+                + hashlib.sha256(image.tobytes()).digest())
+
+    def staged_image(path):
+        if path not in signatures:
+            with Image.open(path) as image:
+                signatures[path] = (image.mode, image.size, image_signature(image))
+        return signatures[path]
+
+    def same_file(path, existing):
+        if not existing.is_file():
+            return False
+        if filecmp.cmp(path, existing, shallow=False):
+            return True
+        mode, size, signature = staged_image(path)
+        try:
+            with Image.open(existing) as image:
+                return (image.format == 'PNG' and image.mode == mode and image.size == size
+                        and image_signature(image) == signature)
+        except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+            return False
+
+    def identical(folder):
+        if not folder.is_dir() or {item.name for item in folder.iterdir()} != {item.name for item in files}:
+            return False
+        return all(same_file(path, folder / path.name) for path in files)
+
+    if destination.exists():
+        if identical(destination):
+            if begin_publish is not None:
+                begin_publish()
+            return destination
+        # A previous (for example manually edited) export has the same input key.
+        # Content-based suffix lets repeat requests reuse the completed replacement.
+        digest = hashlib.sha256()
+        for path in files:
+            digest.update(path.name.encode())
+            digest.update(staged_image(path)[2])
+        alternate = destination.with_name(destination.name + '_' + digest.hexdigest()[:20])
+        destination = alternate
+        suffix = 1
+        while destination.exists() and not identical(destination):
+            destination = alternate.with_name(alternate.name + '_' + str(suffix))
+            suffix += 1
+    if begin_publish is not None:
+        begin_publish()
+    if not destination.exists():
+        stage.rename(destination)
+    return destination
+
+
+def inverse_gradient(filename,payload,document,*,checkpoint=None,begin_publish=None):
+    def check():
+        if checkpoint is not None:
+            checkpoint()
+    check()
     strength=float(payload.get('strength',1));tac=float(payload.get('tac',300))
     if not math.isfinite(strength) or not 0<=strength<=1:raise ValueError('반영 강도는 0~1 사이여야 합니다.')
     if not math.isfinite(tac) or not 100<=tac<=400:raise ValueError('잉크량 상한은 100~400%여야 합니다.')
     target,axis,target_preview,analysis=_analyze(filename,payload)
-    model=PhotoModel(document);limit=math.floor(tac*255/100+1e-8)
-    from prediction import Predictor,gamut_flags
+    check()
+    limit=ink_code_limit(tac)
+    from prediction import Predictor,gamut_flags,image
     mode=payload.get('model_mode','photo')
     if mode=='icc':strength=0.
     predictor=Predictor(document,strength,mode)
+    model=predictor.model
     def forward(points):
         predicted,baseline,values=predictor.forward(points,'RGB')
         return predicted,values
     sample_t=np.linspace(0,1,33);target_lab=rgb_to_lab(target)
     weights=np.ones(33);weights[[0,-1]]=2
-    endpoints=[inverse_color({'rgb':target[n].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document) for n in (0,-1)]
+    # A target's ICC alarm depends on its RGB alone. This one transform still
+    # checks every sample, including both endpoints and the optional midpoint.
+    alarms = gamut_flags(target)
+    search_work = {'coarse_tables': {}, 'target_alarms': {
+        tuple(color): bool(alarm) for color, alarm in zip(target, alarms)}}
+    endpoints=[inverse_color({'rgb':target[n].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document,predictor=predictor,_gradient_work=search_work,checkpoint=checkpoint) for n in (0,-1)]
     seeds=[np.array([r['rgb_result']['input_rgb'] for r in endpoints]).reshape(-1),target[[0,-1]].reshape(-1),np.full(6,255)]
+    # The search revisits stops when refining several seeds. Scores depend
+    # only on these 6 or 9 bytes during this request's fixed forward model.
+    scores_by_stops = {}
     def score(candidates,count):
-        candidates=np.asarray(candidates,dtype=int).reshape(-1,count,3)
-        inputs=np.rint(np.stack([_curve(s,sample_t) for s in candidates])).astype(int)
-        predicted,ink=forward(inputs.reshape(-1,3));predicted=predicted.reshape(-1,33,3);ink=ink.reshape(-1,33,4)
-        delta=np.linalg.norm(rgb_to_lab(predicted)-target_lab,axis=-1)
-        cost=np.average(delta**2,axis=1,weights=weights)+.2*np.max(delta**2,axis=1)
-        valid=np.max(ink.sum(axis=-1),axis=1)<=limit
-        return np.where(valid,cost,np.inf)
+        check()
+        candidates = np.asarray(candidates,dtype=np.uint8).reshape(-1,count,3)
+        keys = [row.tobytes() for row in candidates]
+        missing = [i for i,key in enumerate(keys) if key not in scores_by_stops]
+        if missing:
+            inputs = _sample_stop_curves(candidates[missing])
+            rows = inputs.reshape(-1,3)
+            _, first, lookup = np.unique(_rgb_codes(rows), return_index=True, return_inverse=True)
+            predicted, ink = forward(rows[first])
+            predicted = predicted[lookup.reshape(-1)].reshape(-1,33,3)
+            ink_totals = ink.sum(axis=1)[lookup.reshape(-1)].reshape(-1,33)
+            delta = np.linalg.norm(rgb_to_lab(predicted) - target_lab, axis=-1)
+            squared = delta ** 2
+            costs = np.average(squared,axis=1,weights=weights) + .2 * np.max(squared,axis=1)
+            feasible_costs = np.where(ink_totals.max(axis=1) <= limit, costs, np.inf)
+            scores_by_stops.update((keys[i],cost) for i,cost in zip(missing,feasible_costs))
+        return np.asarray([scores_by_stops[key] for key in keys])
+
     def fit(seeds,count):
         seeds=np.clip(np.rint(seeds),0,255).astype(int).reshape(-1,count*3);scores=score(seeds,count)
         current=seeds[int(np.argmin(scores))];best=float(np.min(scores))
+        directions = _gradient_directions(count)
         for step in (16,8,4,2,1):
             for _ in range(6):
-                directions=[np.zeros(count*3,dtype=int)]
-                for n in range(count*3):
-                    for sign in (-1,1):
-                        d=np.zeros(count*3,dtype=int);d[n]=sign;directions.append(d)
-                for channel in range(3):
-                    for sign in (-1,1):
-                        d=np.zeros(count*3,dtype=int);d[channel::3]=sign;directions.append(d)
-                candidates=np.unique(np.clip(current+np.array(directions)*step,0,255),axis=0)
+                candidates=np.unique(np.clip(current+directions*step,0,255),axis=0)
                 scores=score(candidates,count);index=int(np.argmin(scores))
                 if float(scores[index])>=best-1e-9:break
                 current=candidates[index];best=float(scores[index])
         return current.reshape(count,3)
+    repaired_stops = {}
     def repair(stops):
         stops=np.clip(np.rint(stops),0,255).astype(int).reshape(-1,3)
+        key = stops.tobytes()
+        if key in repaired_stops:
+            return repaired_stops[key]
         # Verify every quantized RGB state, rather than only 513 sample points.
         for _ in range(256):
-            _,fine_ink=forward(_quantized_ramp(stops))
-            if int(fine_ink.sum(axis=1).max())<=limit:break
+            check()
+            states = _quantized_ramp(stops)
+            fine_ink = np.asarray(ImageCms.applyTransform(image(states), predictor.to_ink)).reshape(-1,4)
+            max_ink = int(fine_ink.sum(axis=1).max())
+            if max_ink <= limit:break
             stops=np.minimum(stops+1,255)
         else:raise ValueError('그라데이션 전체 구간에서 잉크량 제한을 만족하는 후보를 찾지 못했습니다.')
-        return stops,fine_ink
+        repaired_stops[key] = repaired_stops[stops.tobytes()] = (stops, max_ink)
+        return stops, max_ink
     def result(stops):
-        stops,fine_ink=repair(stops)
+        stops,max_ink=repair(stops)
         inputs=np.rint(_curve(stops,sample_t)).astype(int);predicted,ink=forward(inputs)
         delta=np.linalg.norm(rgb_to_lab(predicted)-target_lab,axis=1)
         stop_t=np.linspace(0,1,len(stops));stop_targets=np.rint(_curve(target,stop_t)).astype(int);stop_pred,stop_ink=forward(stops)
         rows=[]
         for n,(rgb,desired,printed,channels) in enumerate(zip(stops,stop_targets,stop_pred,stop_ink)):
             rows.append({'position_percent':round(stop_t[n]*100),'input_rgb':rgb.tolist(),'target_rgb':desired.tolist(),'predicted_rgb':printed.tolist(),'converted_cmyk':(np.floor(channels*10000/255)/100).tolist(),'delta_e76':round(float(np.linalg.norm(rgb_to_lab(printed)-rgb_to_lab(desired))),2)})
-        return {'stops':rows,'mean_delta_e76':round(float(delta.mean()),2),'max_delta_e76':round(float(delta.max()),2),'max_ink_percent':round(float(fine_ink.sum(axis=1).max()*100/255),2),'ink_validation':'all quantized RGB states on encoded-sRGB linear segments','predicted_samples':predicted.tolist(),'input_samples':inputs.tolist(),'reference_support':reference_support(model,inputs) if mode=='photo' else None}
+        return {'stops':rows,'mean_delta_e76':round(float(delta.mean()),2),'max_delta_e76':round(float(delta.max()),2),'max_ink_percent':round(max_ink*100/255,2),'ink_validation':'all quantized RGB states on encoded-sRGB linear segments','predicted_samples':predicted.tolist(),'input_samples':inputs.tolist(),'reference_support':reference_support(model,inputs) if mode=='photo' else None}
     def final_cost(record):
         delta=np.linalg.norm(rgb_to_lab(record['predicted_samples'])-target_lab,axis=1)
         return float(np.average(delta**2,weights=weights)+.2*np.max(delta**2))
@@ -202,7 +352,7 @@ def inverse_gradient(filename,payload,document):
         alternatives.extend([result(feasible),result(fit([feasible],2))])
     two=min(alternatives,key=final_cost);three=None
     if (two['mean_delta_e76']>3 or two['max_delta_e76']>6) and analysis['spatial_residual_delta_e76']<=5:
-        middle=inverse_color({'rgb':target[16].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document)['rgb_result']['input_rgb']
+        middle=inverse_color({'rgb':target[16].tolist(),'strength':strength,'tac':tac,'model_mode':mode},document,predictor=predictor,_gradient_work=search_work,checkpoint=checkpoint)['rgb_result']['input_rgb']
         seed3=[two['stops'][0]['input_rgb'],middle,two['stops'][1]['input_rgb']]
         # A two-stop fit can move both endpoints far from their target colors
         # while compromising for a bright/dark middle. Retain that candidate,
@@ -218,17 +368,41 @@ def inverse_gradient(filename,payload,document):
         alternatives=[result(fit([start],3)) for start in starts]
         constant=min(alternatives,key=final_cost)
         if constant['mean_delta_e76']<two['mean_delta_e76']-.35:three=constant
-    key=hashlib.sha256((json.dumps(payload,sort_keys=True)+json.dumps(document,sort_keys=True)+str(pathlib.Path(filename).stat().st_mtime_ns)).encode()).hexdigest()[:20]
-    out=BASE/'exports'/('gradient_'+key);out.mkdir(exist_ok=True)
-    save_srgb(target_preview,out/'target.png')
-    ph,pw=target_preview.height,target_preview.width
-    yy,xx=np.meshgrid(np.linspace(0,1,ph),np.linspace(0,1,pw),indexing='ij')
-    t=(xx*axis[0]+yy*axis[1]-np.minimum(axis,0).sum())/np.abs(axis).sum()
-    def previews(record,name):
-        input_pixels=np.clip(np.rint(_curve([s['input_rgb'] for s in record['stops']],t.reshape(-1))),0,255).astype(np.uint8).reshape(ph,pw,3)
-        output_pixels=forward(input_pixels.reshape(-1,3))[0].astype(np.uint8).reshape(ph,pw,3)
-        save_srgb(Image.fromarray(input_pixels),out/(name+'_input.png'));save_srgb(Image.fromarray(output_pixels),out/(name+'_predicted.png'))
-        record['input_preview']=(out/(name+'_input.png')).relative_to(BASE).as_posix();record['predicted_preview']=(out/(name+'_predicted.png')).relative_to(BASE).as_posix()
-    previews(two,'two')
-    if three:previews(three,'three')
-    return {'analysis':analysis,'target_stops':[target[0].tolist(),target[-1].tolist()],'target_preview':(out/'target.png').relative_to(BASE).as_posix(),'two_stop':two,'three_stop':three,'strength':strength,'tac_limit':tac,'model_mode':mode,'input_cmyk_profile':predictor.input_profile,'icc_gamut_warning_percent':round(float(gamut_flags(target).mean()*100),2),'icc_gamut_scope':'FOGRA39 target-color sample alarm; not empirical fit residual','extrapolated_sample_percent':round(float((model.nearest(two['input_samples'])>12).mean()*100),2) if mode=='photo' else None,'model_name':document.get('name'),'metric':'Delta E 76, sRGB-derived D65 Lab','interpolation':'encoded sRGB linear interpolation','note':'사진 모드는 sRGB 입력을 새 사진 모델로 직접 예측합니다. ICC 모드는 별도 FOGRA39 표준 조건입니다. 색차 임계값과 ICC 색역 경고는 다르며, 경고 없음은 4도 재현 보장이 아닙니다. 최종 인쇄 PDF로 확인해 주세요. 사진 보정과 방향·색 추출은 추정입니다.'}
+    key=hashlib.sha256(('gradient-export-v2\0'+json.dumps(payload,sort_keys=True)+json.dumps(document,sort_keys=True)+str(pathlib.Path(filename).stat().st_mtime_ns)).encode()).hexdigest()[:20]
+    destination = BASE / 'exports' / ('gradient_' + key)
+    with tempfile.TemporaryDirectory(prefix='.gradient_', dir=BASE) as tmp:
+        out = pathlib.Path(tmp) / 'bundle'
+        out.mkdir()
+        check()
+        save_srgb(target_preview,out/'target.png')
+        ph,pw=target_preview.height,target_preview.width
+        yy,xx=np.meshgrid(np.linspace(0,1,ph),np.linspace(0,1,pw),indexing='ij')
+        t=(xx*axis[0]+yy*axis[1]-np.minimum(axis,0).sum())/np.abs(axis).sum()
+        # Preserve the full H×W×3 matrix shape used by the reference implementation
+        # for Lab distances; reuse this identical target if both variants are saved.
+        preview_target_lab = rgb_to_lab(np.asarray(target_preview))
+        def previews(record,name):
+            check()
+            input_pixels=np.clip(np.rint(_curve([s['input_rgb'] for s in record['stops']],t.reshape(-1))),0,255).astype(np.uint8).reshape(ph,pw,3)
+            # Forward each distinct stored RGB code once. A full preview can have
+            # 210,000 pixels but only a few hundred different ramp colors.
+            rows = input_pixels.reshape(-1,3)
+            _, first, lookup = np.unique(_rgb_codes(rows), return_index=True, return_inverse=True)
+            predicted,actual_ink=forward(rows[first])
+            actual_max=int(actual_ink.sum(axis=1).max())
+            if actual_max>limit:raise ValueError('저장 이미지의 잉크량 검증에 실패했습니다. 결과를 사용하지 마세요.')
+            output_pixels=predicted[lookup.reshape(-1)].astype(np.uint8).reshape(ph,pw,3)
+            errors=np.linalg.norm(rgb_to_lab(output_pixels)-preview_target_lab,axis=-1)
+            record['saved_png_max_ink_percent']=float(actual_max*100/255)
+            record['saved_png_mean_delta_e76']=float(errors.mean())
+            record['saved_png_max_delta_e76']=float(errors.max())
+            save_srgb(Image.fromarray(input_pixels),out/(name+'_input.png'));save_srgb(Image.fromarray(output_pixels),out/(name+'_predicted.png'))
+        previews(two,'two')
+        if three:previews(three,'three')
+        check()
+        out = publish_gradient(out, destination, begin_publish)
+    for name, record in [('two', two), ('three', three)]:
+        if record is not None:
+            record['input_preview'] = (out / (name + '_input.png')).relative_to(BASE).as_posix()
+            record['predicted_preview'] = (out / (name + '_predicted.png')).relative_to(BASE).as_posix()
+    return {'analysis':analysis,'target_stops':[target[0].tolist(),target[-1].tolist()],'target_preview':(out/'target.png').relative_to(BASE).as_posix(),'two_stop':two,'three_stop':three,'strength':strength,'tac_limit':tac,'model_mode':mode,'input_cmyk_profile':predictor.input_profile,'icc_gamut_warning_percent':round(float(alarms.mean()*100),2),'icc_gamut_scope':'FOGRA39 target-color sample alarm; not empirical fit residual','extrapolated_sample_percent':two['reference_support']['extrapolated_percent'] if mode=='photo' else None,'model_name':document.get('name'),'metric':'Delta E 76, sRGB-derived D65 Lab','interpolation':'encoded sRGB linear interpolation','note':'사진 모드는 sRGB 입력을 새 사진 모델로 직접 예측합니다. ICC 모드는 별도 FOGRA39 표준 조건입니다. 색차 임계값과 ICC 색역 경고는 다르며, 경고 없음은 4도 재현 보장이 아닙니다. 최종 인쇄 PDF로 확인해 주세요. 사진 보정과 방향·색 추출은 추정입니다.'}

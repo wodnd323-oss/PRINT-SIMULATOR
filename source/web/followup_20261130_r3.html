@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HARDYS 인쇄색 시뮬레이터 V11.2 후속 R3 안내</title>
+<style>body{max-width:53rem;margin:2rem auto;padding:0 1rem;font:1rem/1.75 system-ui,sans-serif;color:#23272a}h1{font-size:1.65rem}h2{font-size:1.2rem;margin-top:1.8rem}li{margin:.4rem 0}code{background:#f1f3f5;padding:.1rem .25rem}</style>
+</head><body>
+<h1>HARDYS 인쇄색 시뮬레이터 V11.2 후속 R3</h1>
+<p>2026년 11월 30일. R2에서 사용한 원본·사진·프로파일·강도에 대해 계산 결과를 대조하며 반복 연산과 프루프 처리 중 최대 메모리를 줄인 Windows용 후보입니다.</p>
+<h2>빨라진 작업</h2>
+<ul><li>같은 원본과 보정에서 강도만 바꾸면 예상색은 새로 계산하고 강도와 무관한 기준 범위 표시와 통계는 다시 사용합니다.</li>
+<li>그라데이션의 각 추천 색을 찾을 때 초기 후보 전체와 순서가 같은 경우에만 정방향 결과를 재사용합니다. 찾을 색이나 검사할 양자화 상태를 줄이지 않습니다.</li>
+<li>이미지 프루프의 색역 경고를 작은 구간으로 나눠 모든 픽셀을 검사합니다. 경고 이미지가 프루프와 같을 때는 이미 저장한 PNG를 복사합니다.</li></ul>
+<h2>정확도와 검증 범위</h2>
+<p>검증 자료에는 R2와 R3에서 동일 입력으로 만든 예상색·추천값·범위 표시·경고 이미지·TAC 및 색차의 비교와 Windows 측정 결과가 있습니다. 이미지의 경고 표시와 최종 저장 PNG의 검사를 유지합니다. 큰 파일은 원본 크기에 따른 디코딩 메모리가 필요합니다.</p>
+<p>ICC 변환을 생략하면 같은 RGB 숫자가 다른 색으로 해석될 수 있습니다. 저장 PNG에서 일부 픽셀만 검사하면 잉크량 상한 초과를 놓칠 수 있습니다. 색역 경고는 예상색이 같아도 인쇄 판단에 필요합니다.</p>
+<p>사진 예측은 케이스7 전달 PDF와 실물 사진의 대응 영역을 기준으로 원본 ICC → sRGB → D65 Lab → 사진 보정 한 번을 적용합니다. FOGRA39 표준 프루프는 별도이며 마지막 화면 변환의 검정점 보정은 꺼져 있습니다. 13개 기준 영역의 학습 평균 ΔE76은 1.58, 같은 입력색을 모두 제외한 평균은 5.81, 최대는 19.91입니다. 새 색 계열의 실물 정확도는 미검증입니다.</p>
+<h2>설치와 복구</h2>
+<ol><li>기존 V11.2 또는 R2를 종료하고 설치 폴더 전체를 백업합니다.</li>
+<li>업데이트 ZIP을 풀고 <code>UPDATE_FILES</code> 안의 내용물을 <code>START.cmd</code>가 있는 폴더에 덮어씁니다. 새 PC에는 전체 설치 ZIP을 별도 폴더에 풉니다.</li>
+<li><code>START.cmd</code>로 실행하고 상단의 R3 표시를 확인합니다. 복구할 때는 프로그램을 종료한 뒤 백업 폴더에서 실행합니다.</li></ol>
+<p>사용자 보정·업로드·내보내기는 패치 대상에서 제외됩니다. <a href="followup_20261130_r2.html">R2 변경점과 원본 계산 기준</a></p>
+</body></html>
