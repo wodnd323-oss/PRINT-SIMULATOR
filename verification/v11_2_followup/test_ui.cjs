@@ -257,6 +257,18 @@ async function main(){
     newRequest.resolve({rgb:[1,111,1],xy:[10,20]});await fresh;
     record('Reference replacement excludes old-photo clicks through upload and accepts the new photo',h.state.targetPick.asset==='assets/B.png'&&h.state.targetPick.rgb[1]===111);
   }
+  {
+    const h=harness();await h.ctx.selectCase('A');
+    const pick=h.ctx.pick({currentTarget:h.$('beforeImage'),clientX:6,clientY:7},'source'),sample=h.requests.at(-1);
+    const upload=h.ctx.importFile({name:'new.pdf',type:'application/pdf',size:10}),submission=h.requests.at(-1);
+    assert.equal(submission.route,'/api/pdf?progressive=1&name=new.pdf');assert(h.$('savePng').disabled);
+    await h.$('savePng').onclick();assert.equal(h.downloads.length,0);
+    await h.ctx.pick({currentTarget:h.$('beforeImage'),clientX:30,clientY:10},'source');
+    assert.equal(h.requests.at(-1),submission);
+    sample.resolve({rgb:[1,2,3],xy:[6,7]});await pick;
+    submission.reject(Error('invalid PDF'));assert.equal(await upload,false);
+    record('Opening a new file immediately invalidates old picks and holds export until preparation ends',h.state.sourcePick===null&&!h.$('savePng').disabled&&h.state.current.id==='A');
+  }
   report.completed=true;
 }
 main().catch(e=>{report.completed=false;report.failure=e.stack;process.exitCode=1;}).finally(()=>{fs.writeFileSync(path.join(OUT,'ui_state_results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));});
