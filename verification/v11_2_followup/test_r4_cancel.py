@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -185,6 +186,30 @@ def worker(app, candidate, root):
                     release.set()
                 wait(late, 'cancelled')
             assert export_files() == files and not list(root.glob('.gradient_*'))
+            # Simulate a prior LittleCMS session with a different ICC header timestamp.
+            # Its unchanged RGB/profile must reuse the old directory; a changed profile
+            # must instead receive a new path without replacing the previous files.
+            published = (root / completed['target_preview']).parent
+            old_copy = root / 'old-session'
+            stage = root / 'next-session'
+            shutil.copytree(published, old_copy)
+            shutil.copytree(published, stage)
+            target = old_copy / 'target.png'
+            with Image.open(target) as im:
+                pixels = im.copy()
+                profile = bytearray(im.info['icc_profile'])
+            profile[24:26] = (2001).to_bytes(2, 'big')
+            pixels.save(target, icc_profile=bytes(profile))
+            previous_bytes = target.read_bytes()
+            assert inverse_gradient.publish_gradient(stage, old_copy, None) == old_copy
+            assert target.read_bytes() == previous_bytes
+            profile[48:52] = b'TEST'
+            pixels.save(target, icc_profile=bytes(profile))
+            previous_bytes = target.read_bytes()
+            alternate = inverse_gradient.publish_gradient(stage, old_copy, None)
+            assert alternate != old_copy and target.read_bytes() == previous_bytes
+            shutil.copytree(published, stage)
+            assert inverse_gradient.publish_gradient(stage, old_copy, None) == alternate
         else:
             assert stale['result'] == completed
     finally:
@@ -197,7 +222,8 @@ def worker(app, candidate, root):
             'latest_equal_standalone':latest == standalone, 'latest_result_sha256':digest(latest),
             'gradient_result_sha256':digest(completed), 'gradient_decoded_pngs':decoded,
             'windows_processor_affinity':one_cpu if os.name == 'nt' else None,
-            'queued_and_late_cancellation_checked':candidate}
+            'queued_and_late_cancellation_checked':candidate,
+            'cross_session_reuse_and_distinct_profile_preservation_checked':candidate}
 
 
 def main():

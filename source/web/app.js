@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);
-const state={catalog:null,calibration:null,current:null,page:0,preview:null,photo:null,photoName:'7번 파란 케이스',sourcePick:null,targetPick:null,busy:false,busyOperations:0,selectionSequence:0,photoSequence:0,pendingCalibration:0,sequence:0,inverseSequence:0,colorSequence:0,colorKind:'rgb',pickSequence:{source:0,target:0},calibrationSequence:0,calibrationQueue:Promise.resolve(),confirmedCalibration:null};
+const state={catalog:null,calibration:null,current:null,page:0,preview:null,photo:null,photoName:'7번 파란 케이스',sourcePick:null,targetPick:null,busy:false,busyOperations:0,selectionSequence:0,openingSelection:null,photoSequence:0,replacingPhoto:false,pendingCalibration:0,sequence:0,inverseSequence:0,colorSequence:0,colorKind:'rgb',pickSequence:{source:0,target:0},calibrationSequence:0,calibrationQueue:Promise.resolve(),confirmedCalibration:null};
 const assetURL=p=>'/'+p.split('/').map(encodeURIComponent).join('/');
 const safeText=value=>String(value??'');
 function status(text,busy=false){$('status').textContent=text;$('status').classList.toggle('busy',busy);}
@@ -92,8 +92,11 @@ function currentPage(){return state.current?.pages[state.page];}
 function cmykImage(item=state.current){return item?.gamut_info?.working_mode==='CMYK';}
 function fillCases(){const select=$('caseSelect');select.replaceChildren();state.catalog.cases.forEach(c=>{const option=new Option(c.name,c.id);select.add(option);});if(state.current)select.value=state.current.id;}
 function fitImages(){return fitViewerImages();}
+function canExport(){
+  return !!state.displayOutput&&state.openingSelection!==state.selectionSequence;
+}
 function updateExportButtons(){
-  ['savePng','openPng'].forEach(id=>$(id).disabled=!state.displayOutput);
+  ['savePng','openPng'].forEach(id=>$(id).disabled=!canExport());
 }
 function showAsset(id,path){
   const image=$(id);
@@ -146,6 +149,13 @@ function renderPdfProgress(item,notice=''){
   display.hidden=!progress;
   if(!progress){display.textContent='';return;}
   const pages=item.pages;
+  const options=$('pageSelect').options;
+  pages.forEach((page,i)=>{
+    const option=options[i];if(!option)return;
+    const stage=page.relative&&page.TAC300?'준비됨':page.source?'원본 준비됨':'대기';
+    const label=(i+1)+' / '+pages.length+' · '+stage;
+    if(option.textContent!==label)option.textContent=label;
+  });
   const details=['준비 완료 '+progress.ready_pages+' / '+pages.length+'쪽'];
   if(progress.error)details.push('PDF 처리 오류: '+progress.error);
   else if(notice)details.push(notice);
@@ -215,12 +225,17 @@ async function importFile(file,kind='auto'){
   if(kind==='auto')kind=/\.pdf$/i.test(file.name)?'pdf':/\.(png|jpe?g)$/i.test(file.name)?'rgb':null;
   if(!kind){error('PDF, PNG 또는 JPG 파일을 선택해 주세요.');return;}
   if(file.size>220*1024*1024){error('220MB 이하 파일을 선택해 주세요.');return;}
-  const selection=++state.selectionSequence;
+  const selection=++state.selectionSequence;state.openingSelection=selection;clearPick('source');
   const finish=beginBusy(kind==='pdf'?'원본 프로파일 해석 및 별도 표준 프루핑 중…':'이미지 형식 및 인쇄색 확인 중…');error('');
   try{const j=await request('/api/'+kind+(kind==='pdf'?'?progressive=1&name=':'?name=')+encodeURIComponent(file.name),{body:file,type:kind==='pdf'?'application/pdf':file.type||'application/octet-stream'});const record=await waitJob(j.job);const prior=state.catalog.cases.findIndex(c=>c.id===record.id);if(prior>=0)state.catalog.cases[prior]=record;else state.catalog.cases.push(record);fillCases();if(selection!==state.selectionSequence)return true;await selectCase(record.id);if(state.current===record&&record.gamut_info)status(record.gamut_info.gamut_check_applicable===false?'CMYK 이미지 비교 준비 완료':'색역 초과 예상 '+record.gamut_info.gamut_alarm_percent+'%');return true;}
-  catch(e){if(selection===state.selectionSequence){error(e.message);status('파일 확인 필요');}return false;}finally{finish();}
+  catch(e){if(selection===state.selectionSequence){error(e.message);status('파일 확인 필요');}return false;}finally{if(state.openingSelection===selection)state.openingSelection=null;finish();}
 }
-function clearPicks(){state.pickSequence.source++;state.pickSequence.target++;state.sourcePick=null;state.targetPick=null;['source','target'].forEach(side=>{$(side+'Swatch').style.background='white';$(side+'Value').textContent=side==='source'?'왼쪽 그림을 클릭하세요':'기준 사진을 클릭하세요';});}
+function clearPick(side){
+  state.pickSequence[side]++;state[side+'Pick']=null;
+  $(side+'Swatch').style.background='white';
+  $(side+'Value').textContent=side==='source'?'왼쪽 그림을 클릭하세요':'기준 사진을 클릭하세요';
+}
+function clearPicks(){clearPick('source');clearPick('target');}
 function paintAnchors(){
   if(!state.confirmedCalibration)state.confirmedCalibration=JSON.parse(JSON.stringify(state.calibration));
   const tbody=$('anchorRows');tbody.replaceChildren();let enabled=0;
@@ -258,7 +273,7 @@ async function saveCalibration(document=state.calibration,route='/api/calibratio
   state.calibrationQueue=save.catch(()=>false);return save;
 }
 async function pick(event,side){
-  if(!$('pickMode').checked||(side==='source'&&!currentPage()?.source))return;const im=event.currentTarget,rect=im.getBoundingClientRect();if(im.complete===false||!im.naturalWidth||!rect.width||!rect.height)return;
+  if(!$('pickMode').checked||(side==='source'&&(!currentPage()?.source||state.openingSelection===state.selectionSequence))||(side==='target'&&state.replacingPhoto))return;const im=event.currentTarget,rect=im.getBoundingClientRect();if(im.complete===false||!im.naturalWidth||!rect.width||!rect.height)return;
   const x=Math.floor((event.clientX-rect.left)/rect.width*im.naturalWidth),y=Math.floor((event.clientY-rect.top)/rect.height*im.naturalHeight);
   const asset=side==='source'?currentPage().source:state.photo,sequence=++state.pickSequence[side];
   state[side+'Pick']=null;
@@ -400,15 +415,14 @@ function bind(){
   $('pdfInput').onchange=e=>{const file=e.target.files[0];e.target.value='';importFile(file);};$('rgbInput').onchange=e=>{const file=e.target.files[0];e.target.value='';importFile(file,'rgb');};
   $('caseSelect').onchange=e=>selectCase(e.target.value);$('pageSelect').onchange=e=>changePage(Number(e.target.value));
   $('zoomSelect').onchange=fitImages;['beforeImage','afterImage'].forEach(id=>$(id).onload=fitImages);
-  $('strength').oninput=()=>{$('strengthValue').textContent=$('strength').value+'%';resetColorResult();};$('strength').onchange=()=>{resetInverseResult();refreshPreview();if($('colorDialog').open)checkColor(state.colorKind);};$('viewSelect').onchange=paintView;
+  $('strength').oninput=()=>{$('strengthValue').textContent=$('strength').value+'%';invalidatePredictions();};$('strength').onchange=()=>{resetInverseResult();refreshPreview();if($('colorDialog').open)checkColor(state.colorKind);};$('viewSelect').onchange=paintView;
   $('rangeBtn').onclick=()=>{$('viewSelect').value=$('viewSelect').value==='range'?'matched':'range';paintView();};
   $('pickMode').onchange=()=>{const value=$('pickMode').checked;['beforeImage','photoImage'].forEach(id=>$(id).classList.toggle('pick',value));};
   $('beforeImage').onclick=e=>pick(e,'source');$('photoImage').onclick=e=>pick(e,'target');
   $('photoInput').onchange=async e=>{
     const file=e.target.files[0];e.target.value='';if(!file)return;
-    const sequence=++state.photoSequence;
-    state.pickSequence.target++;state.targetPick=null;
-    $('targetSwatch').style.background='white';$('targetValue').textContent='기준 사진을 클릭하세요';
+    const sequence=++state.photoSequence;state.replacingPhoto=true;
+    clearPick('target');
     const finish=beginBusy('기준 사진의 색상 프로파일 해석 중…');
     try{
       const r=await request('/api/photo?name='+encodeURIComponent(file.name),{body:file,type:file.type});
@@ -417,7 +431,7 @@ function bind(){
       $('photoCaption').textContent=r.name+' · '+r.info.source_profile+' → sRGB'+(r.info.profile_assumed?' (프로파일 가정)':'')+(r.info.input_warnings?.length?' · '+r.info.input_warnings.join(' '):'');
       status('사진 변경 완료 · 기준점을 새로 추가하세요');
     }catch(err){if(sequence===state.photoSequence){error(err.message);status('파일 확인 필요');}}
-    finally{finish();}
+    finally{if(sequence===state.photoSequence)state.replacingPhoto=false;finish();}
   };
   $('addAnchor').onclick=async()=>{
     if(!state.sourcePick||!state.targetPick){error('색 선택 모드를 켠 뒤 왼쪽 예상색과 기준 사진에서 같은 인쇄 요소를 각각 클릭해 주세요.');return;}
@@ -430,8 +444,8 @@ function bind(){
       $('anchorLabel').value='';clearPicks();
     }
   };
-  $('savePng').onclick=async()=>{const selected=state.displayOutput;if(!selected)return;try{const response=await fetch(assetURL(selected.path));if(!response.ok)throw Error('결과 PNG를 읽지 못했습니다. 다시 계산해 주세요.');const blob=await response.blob();if(selected.path!==state.displayOutput?.path||selected.name!==state.displayOutput.name)return;await saveBlob(blob,selected.name,'image/png');}catch(e){error(e.message);}};
-  $('openPng').onclick=()=>{if(state.displayOutput)window.open(assetURL(state.displayOutput.path),'_blank','noopener');};
+  $('savePng').onclick=async()=>{if(!canExport())return;const selected=state.displayOutput,selection=state.selectionSequence;try{const response=await fetch(assetURL(selected.path));if(!response.ok)throw Error('결과 PNG를 읽지 못했습니다. 다시 계산해 주세요.');const blob=await response.blob();if(selection!==state.selectionSequence||!canExport()||selected.path!==state.displayOutput.path||selected.name!==state.displayOutput.name)return;await saveBlob(blob,selected.name,'image/png');}catch(e){error(e.message);}};
+  $('openPng').onclick=()=>{if(canExport())window.open(assetURL(state.displayOutput.path),'_blank','noopener');};
   $('saveModel').onclick=async()=>{try{if(state.pendingCalibration)await state.calibrationQueue;await saveBlob(new Blob([JSON.stringify(state.calibration,null,2)],{type:'application/json'}),'HARDYS_photo_calibration.json','application/json');}catch(e){error(e.message);}};
   $('loadModel').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const doc=JSON.parse(await f.text());if(!Array.isArray(doc.anchors))throw Error('올바른 보정 기준 JSON이 아닙니다.');await saveCalibration(doc);}catch(e){error(e.message);}};
   $('resetModel').onclick=async()=>{try{await saveCalibration({},'/api/reset');}catch(e){error(e.message);}};

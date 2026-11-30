@@ -1,22 +1,14 @@
 """On-demand local performance measurements for the bundled Windows application."""
-import ctypes
 import datetime
-import functools
-import importlib.util
 import json
 import os
 from pathlib import Path
-import platform
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
-from ctypes import wintypes
-from unittest.mock import patch
 
 APP = Path(__file__).resolve().parent
 REPORTS = APP / 'state' / 'performance'
@@ -74,6 +66,9 @@ def measure_and_save():
 
 
 def peak_working_set_mib():
+    import ctypes
+    from ctypes import wintypes
+
     class Counters(ctypes.Structure):
         _fields_ = [('cb', wintypes.DWORD), ('faults', wintypes.DWORD)] + [
             (key, ctypes.c_size_t) for key in ('peak', 'working', 'peak_paged', 'paged',
@@ -90,6 +85,13 @@ def peak_working_set_mib():
 
 
 def measure(work):
+    import functools
+    import importlib.util
+    import platform
+    import shutil
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
     # Import the application against an empty private state tree. In particular
     # server.initialize_model() must never read or migrate the user's calibration.
     sys.path.insert(0, str(APP))
@@ -173,8 +175,8 @@ def measure(work):
                       'preview_strengths':[1,1,.65], 'gradient_size':[256,48], 'gradient_options':options,
                       'saved_preview_bytes':exported.stat().st_size},
             'measurements':measurements, 'peak_working_set_mib':peak,
-            'scope': {'cold':'empty application result cache, operating-system caches unchanged',
-                      'memory_cpu':'measurement process including Python; excludes browser and Ghostscript child',
+            'scope': {'cold':'empty application result cache; Windows file caches are not flushed',
+                      'memory_cpu':'measurement process including Python; excludes the resident server, browser and Ghostscript child',
                       'components':'observed operations within the corresponding wall time; PNG encoding includes writing; may overlap',
                       'isolation':'private temporary project on the reporting drive; application thread settings'},
             'validation': {'revisit_identical':True, 'gradient_max_ink_percent':gradient['two_stop']['saved_png_max_ink_percent']}}

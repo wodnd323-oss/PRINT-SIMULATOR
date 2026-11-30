@@ -2,6 +2,8 @@
 import copy
 import json
 import os
+import re
+import shutil
 from pathlib import Path
 import tempfile
 import threading
@@ -21,14 +23,45 @@ def fingerprint(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def lock_scratch(stream):
+    stream.seek(0)
+    if os.name == 'nt':
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def reap_interrupted(state):
+    # The OS releases this file lock on process exit, including forced exits.
+    # Only discard private scratch owned by this renderer and never a live job.
+    for old in state.glob('hardys_pdf_stage_*'):
+        try:
+            with (old/'.worker-lock').open('r+b') as marker:
+                if not os.fstat(marker.fileno()).st_size:
+                    continue
+                lock_scratch(marker)
+        except OSError:
+            continue
+        shutil.rmtree(old, ignore_errors=True)
+
+
 class Document:
     def __init__(self, base, pdf, sha, name, inspect_spaces, save):
         self.pdf = pdf
         self.save = save
         self.initial = fingerprint(pdf)
-        self.temp = tempfile.TemporaryDirectory(prefix='pdf_', dir=base/'state')
+        state = base/'state'
+        reap_interrupted(state)
+        self.temp = tempfile.TemporaryDirectory(prefix='hardys_pdf_stage_', dir=state)
+        self.marker = None
         try:
             self.work = Path(self.temp.name)
+            self.marker = (self.work/'.worker-lock').open('xb+')
+            lock_scratch(self.marker)
+            self.marker.write(b'1')
+            self.marker.flush()
             self.plan = proof_pdf.prepare_render(pdf, self.work, inspect_spaces=inspect_spaces)
             info = self.plan.info
             if info['source_sha256'] != sha or fingerprint(pdf) != self.initial:
@@ -58,6 +91,8 @@ class Document:
 
     def close(self):
         self.plan = None
+        if self.marker is not None:
+            self.marker.close()
         self.temp.cleanup()
 
     def restore(self):
@@ -80,15 +115,15 @@ class Document:
                     break
                 for role in roles:
                     self.checks[page-1][role] = hashes[role]
-                self.expose(page, roles)
+                self.expose(self.record, page, roles)
         if self.record['progressive']['ready_pages'] != self.record['page_count']:
             self.final.unlink(missing_ok=True)
             self.save(self.partial, self.record)
 
-    def expose(self, page, roles):
-        self.record['pages'][page-1].update({role: self.prefix+'/'+filename(page, role) for role in roles if role != 'ink'})
+    def expose(self, record, page, roles):
+        record['pages'][page-1].update({role: self.prefix+'/'+filename(page, role) for role in roles if role != 'ink'})
         if roles == PROOF:
-            self.record['progressive']['ready_pages'] += 1
+            record['progressive']['ready_pages'] += 1
 
     def pending(self):
         pages = self.record['pages']
@@ -189,12 +224,15 @@ class ProgressivePDF:
         try:
             doc.render_stage(page, roles)
             with self.lock:
-                doc.expose(page, roles)
-                doc.record['progressive']['active_page'] = None
-                more = doc.pending() is not None
                 snapshot = copy.deepcopy(doc.record)
-            if more:
-                doc.save(doc.partial, snapshot)
+            doc.expose(snapshot, page, roles)
+            snapshot['progressive']['active_page'] = None
+            # An anchor can be saved as soon as status exposes this source.
+            # Publish its durable provenance before making it visible to HTTP.
+            doc.save(doc.partial, snapshot)
+            with self.lock:
+                doc.record = snapshot
+            if snapshot['progressive']['ready_pages'] < snapshot['page_count']:
                 self.schedule(doc)
             else:
                 complete = doc.finish()
@@ -209,15 +247,30 @@ class ProgressivePDF:
             doc = self.docs.get(self.key(identifier))
             if doc is not None:
                 return copy.deepcopy(doc.record)
+        if isinstance(identifier, str) and re.fullmatch(r'pdf_[0-9a-f]{16}', identifier):
+            base = self.key(identifier)[0]
+            for path in (base/'renders').glob(f'paged_{identifier[4:]}*_{proof_pdf.REVISION}/record.json'):
+                try:
+                    record = json.loads(path.read_text(encoding='utf8'))
+                    if (record['id'] == identifier and record['render_revision'] == proof_pdf.REVISION
+                            and record['progressive']['complete']):
+                        return record
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
         raise ValueError('PDF 작업이 없습니다. PDF를 다시 열어 주세요.')
 
     def prioritize(self, identifier, page):
         with self.lock:
             doc = self.docs.get(self.key(identifier))
-            if doc is None or type(page) is not int or not 1 <= page <= doc.record['page_count']:
-                raise ValueError('PDF 페이지를 확인해 주세요.')
-            doc.priority = page
-            return copy.deepcopy(doc.record)
+            if doc is not None:
+                if type(page) is not int or not 1 <= page <= doc.record['page_count']:
+                    raise ValueError('PDF 페이지를 확인해 주세요.')
+                doc.priority = page
+                return copy.deepcopy(doc.record)
+        record = self.status(identifier)
+        if type(page) is not int or not 1 <= page <= record['page_count']:
+            raise ValueError('PDF 페이지를 확인해 주세요.')
+        return record
 
     def records(self):
         base = Path(self.get_base()).resolve()

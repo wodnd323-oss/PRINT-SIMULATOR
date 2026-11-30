@@ -4,7 +4,7 @@
   const status = $('performanceStatus');
   const run = $('runPerformance');
   const labels = {
-    case7_pdf_import: '케이스7 PDF 열기 및 프루프 생성',
+    case7_pdf_import: '케이스7 PDF 전체 프루프 생성 완료',
     cold_preview: '첫 미리보기 · 강도 100%',
     warm_preview: '같은 미리보기 다시 열기',
     strength_change: '보정 강도 100% → 65%',

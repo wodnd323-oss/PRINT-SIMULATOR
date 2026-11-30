@@ -206,6 +206,16 @@ jobs:
             candidate/*_Update.zip
             candidate/*_KO.html
             candidate/SHA256SUMS
+      - name: Publish the full installer and Korean instructions
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardys-r4-full-install-${{ github.run_id }}-${{ github.run_attempt }}
+          compression-level: 0
+          retention-days: 90
+          path: |
+            candidate/*_Full_Install.zip
+            candidate/*_KO.html
+            candidate/SHA256SUMS
       - name: Preserve verified archives and evidence
         uses: actions/upload-artifact@v4
         with:

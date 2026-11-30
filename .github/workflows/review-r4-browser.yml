@@ -1,46 +1,97 @@
-name: R4 end-to-end browser integration
+name: Supplemental R4 Windows candidate interaction and audit
 on:
   push:
     branches: [review/r4-flows]
 permissions:
   contents: read
 jobs:
-  browser:
+  supplemental:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [browser, native]
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
+      PYTHONDONTWRITEBYTECODE: '1'
       PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Install Chromium
-        shell: pwsh
-        run: |
-          npm install --no-save --no-package-lock playwright@1.57.0
-          if ($LASTEXITCODE -ne 0) { throw 'Playwright install failed' }
-          npx playwright install chromium
-          if ($LASTEXITCODE -ne 0) { throw 'Chromium install failed' }
-      - name: Build and run the candidate
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download and verify baseline V11.2
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads | Out-Null
           gh release download v11.2 --repo wodnd323-oss/PRINT-SIMULATOR --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir downloads
-          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline download failed' }
           $zip = 'downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Wrong baseline' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Baseline hash mismatch' }
           Expand-Archive $zip downloads/base
-          & downloads/base/HARDYS_PrintSimulator_v11_2/runtime/python/python.exe packaging/build_followup.py --base $zip --out downloads/candidate
-          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-          Expand-Archive (Get-Item downloads/candidate/*_Full_Install.zip).FullName downloads/r4
-          $app = (Get-Item downloads/r4/*).FullName
-          node verification/v11_2_followup/test_browser_r4.cjs $app evidence/browser-r4
-          if ($LASTEXITCODE -ne 0) { throw 'Candidate browser flow failed' }
+          Move-Item downloads/base/HARDYS_PrintSimulator_v11_2 reaudit_v11_2_20261123/released_app
+      - name: Build candidate ZIP and verify patch equivalence and user data preservation
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe packaging/build_followup.py --base downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip --out candidate
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate build failed' }
+          Move-Item reaudit_v11_2_20261123/released_app downloads/baseline_app
+          Expand-Archive candidate/HARDYS_PrintSimulator_v11_2_Followup_20261130_R4_Full_Install.zip downloads/candidate
+          Move-Item downloads/candidate/HARDYS_PrintSimulator_v11_2_Followup_R4 reaudit_v11_2_20261123/released_app
+      - name: Install Chromium for actual UI interactions
+        if: matrix.group == 'browser'
+        shell: pwsh
+        run: |
+          npm install --prefix verification/v11_2_followup --no-save playwright@1.58.2
+          if ($LASTEXITCODE -ne 0) { throw 'Playwright install failed' }
+          & verification/v11_2_followup/node_modules/.bin/playwright.cmd install chromium
+          if ($LASTEXITCODE -ne 0) { throw 'Chromium install failed' }
+      - name: Exercise real browser and bundled Windows server
+        if: matrix.group == 'browser'
+        shell: pwsh
+        run: |
+          node verification/v11_2_followup/test_browser.cjs reaudit_v11_2_20261123/released_app evidence/browser
+          if ($LASTEXITCODE -ne 0) { throw 'Browser regression gate failed' }
+          node verification/v11_2_followup/test_browser_r4.cjs reaudit_v11_2_20261123/released_app evidence/browser-r4
+          if ($LASTEXITCODE -ne 0) { throw 'R4 interactive browser regression' }
+      - name: Collect supplemental native gates
+        if: matrix.group == 'native'
+        shell: pwsh
+        run: |
+          $app = (Resolve-Path reaudit_v11_2_20261123/released_app).Path
+          $python = "$app/runtime/python/python.exe"
+          New-Item -ItemType Directory -Force evidence/after | Out-Null
+          & $python verification/v11_2_followup/test_launch_review.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Startup or UI asset verification failed' }
+          & $python "$app/verification_sources/verify_release_v11_2.py" --review-r4 --output evidence/after/native_r4.json
+          if ($LASTEXITCODE -ne 0) { Get-Content evidence/after/native_r4.json; throw 'Native proof gate failed' }
+          & $python "$app/verification_sources/verify_math_v11.py" $app
+          if ($LASTEXITCODE -ne 0) { throw 'Forward/inverse math regression' }
+          Copy-Item "$app/state/verification_math_v11.json" evidence/after/
+          & $python verification/v11_2_followup/test_case7_review.py --app $app --out evidence/after/case7.json
+          if ($LASTEXITCODE -ne 0) { throw 'Original delivered-PDF/photo validation failed' }
+          & $python verification/v11_2_followup/test_model_review.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Model boundaries regression' }
+          & $python verification/v11_2_followup/test_proof_review.py --app $app --fixtures reaudit_v11_2_20261123/proof_inputs/inputs --out evidence/after/proof-review
+          if ($LASTEXITCODE -ne 0) { throw 'ICC provenance or precision regression' }
+          & $python verification/v11_2_followup/test_backend_review.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'Backend regression' }
+          & $python verification/v11_2_followup/test_gradient_review.py --app $app
+          if ($LASTEXITCODE -ne 0) { throw 'Gradient regression' }
+      - name: Test the extracted candidate using its bundled Windows Python and Ghostscript
+        if: always() && matrix.group == 'native'
+        shell: pwsh
+        run: |
+          & reaudit_v11_2_20261123/released_app/runtime/python/python.exe verification/v11_2_followup/verify_candidate.py --audit reaudit_v11_2_20261123 --out evidence/after
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate regression gate failed' }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: browser-r4-${{ github.run_id }}
+          name: supplemental-${{ matrix.group }}-${{ github.run_id }}
           path: evidence/
