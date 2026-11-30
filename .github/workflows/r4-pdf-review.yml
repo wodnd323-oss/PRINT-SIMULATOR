@@ -1,0 +1,44 @@
+name: R4 PDF renderer side-by-side check
+on:
+  push:
+    branches: [review/r4-pdf]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Exercise R3 and the page renderer with the bundled interpreters
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git worktree add --detach r3-source f471ccb501ba800ab64c648012e6d17712074d3a
+          if ($LASTEXITCODE) { throw 'R3 checkout failed' }
+          gh release download v11.2 --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir downloads
+          if ($LASTEXITCODE) { throw 'V11.2 download failed' }
+          $zip = 'downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          python r3-source/packaging/build_followup.py --base $zip --out r3-zip
+          if ($LASTEXITCODE) { throw 'R3 rebuild failed' }
+          $r3zip = (Get-Item r3-zip/*_Full_Install.zip).FullName
+          Expand-Archive $r3zip downloads/r3
+          $before = (Get-Item downloads/r3/HARDYS*).FullName
+          $app = Join-Path $env:RUNNER_TEMP 'pdf-candidate'
+          Copy-Item $before $app -Recurse
+          Copy-Item source/proof_pdf.py,source/pdf_pages.py -Destination $app
+          & "$app/runtime/python/python.exe" verification/v11_2_followup/test_r4_pdf.py --app $app --before $before --out evidence/after/r4_pdf.json
+          if ($LASTEXITCODE) { throw 'Progressive PDF checks failed' }
+          Get-Content evidence/after/r4_pdf.json >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r4-pdf-check
+          path: evidence/after/r4_pdf.json
