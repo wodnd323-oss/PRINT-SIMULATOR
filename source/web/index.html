@@ -35,14 +35,14 @@
 <dialog id="performanceDialog" aria-labelledby="performanceTitle">
 <button type="button" id="closePerformance" class="close">닫기</button>
 <h2 id="performanceTitle">이 PC의 성능 점검</h2>
-<p>케이스7 전달 PDF와 기본 보정으로 미리보기·강도 변경·역산 시간을 측정합니다. 점검 중 다른 계산은 기다릴 수 있습니다. 결과는 이 PC의 <code>state/performance</code> 폴더에 저장됩니다.</p>
+<p>케이스7 전달 PDF와 기본 보정으로 미리보기·강도 변경·역산 시간을 측정합니다. 점검 실행 후 창을 닫아도 측정은 계속되며, 다른 계산은 기다릴 수 있습니다. 결과는 이 PC의 <code>state/performance</code> 폴더에 저장됩니다.</p>
 <button type="button" id="runPerformance" class="primary">점검 실행</button>
 <p id="performanceStatus" role="status" aria-live="polite"></p>
 <div id="performanceResults" hidden>
 <p id="performanceSummary"></p>
 <table><thead><tr><th scope="col">작업</th><th scope="col">경과 시간</th></tr></thead><tbody id="performanceRows"></tbody></table>
 <p id="performanceDetail" class="small"></p>
-<p class="small">첫 미리보기는 앱의 결과 캐시가 비어 있는 상태입니다. 최대 메모리는 점검 프로세스 기준이며 브라우저와 PDF 렌더러는 제외됩니다.</p>
+<p class="small">첫 미리보기는 앱의 결과 캐시가 비어 있는 상태에서 측정하며, Windows 파일 캐시는 그대로 둡니다. 최대 메모리는 점검 프로세스 기준입니다. 앱 서버·브라우저·PDF 렌더러의 메모리는 제외됩니다.</p>
 <button type="button" id="savePerformance" class="secondary">결과 JSON 다운로드</button>
 </div></dialog>
 <dialog id="help"><button class="close" id="closeHelp">닫기</button><h2>사용 방법</h2><p><a href="/web/followup_20261130_r4.html" target="_blank" rel="noopener">V11.2 후속 수정 R4 변경 내용과 검증</a></p><p><a href="/web/calculation_review.html" target="_blank" rel="noopener">왜 이렇게 계산하는지 · 계산 방법 재점검</a></p><ol><li><b>START.cmd</b>로 실행합니다. 창이 이미 열려 있으면 그대로 사용합니다.</li><li><b>PDF / 이미지 열기</b>에서 신규 PDF를 선택합니다. 여러 페이지는 왼쪽 페이지 메뉴로 바꿉니다.</li><li>이미지에서 <b>이미지 복사</b>를 하거나 <b>Win+Shift+S</b>로 캡처한 뒤, 기본 화면에서 <b>Ctrl+V</b>를 누르면 비교 이미지로 열립니다. 목표색 역산 창에서 붙여넣으면 목표 이미지로 열립니다. 각 화면의 붙여넣기 버튼도 사용할 수 있습니다. HEX 등 글자 입력칸에서는 일반 텍스트 붙여넣기를 유지하므로 이미지 붙여넣기는 빈 부분을 클릭하고 실행하세요.</li><li>두 예상 화면을 비교합니다. 휠·＋/−로 확대하고 드래그로 이동할 수 있습니다. 실물 기준 사진 관리는 기준색 추가·수정에서 열 수 있습니다.</li><li><b>새 색 추정 영역 표시</b>에서 자주색으로 보이는 색도 전체 경향으로 계산됩니다. 자주색은 기존 인쇄물에서 직접 확인하지 못한 외삽 영역을 뜻하며, 실제 인쇄색이 아닙니다.</li><li>녹색 등 새 기준을 직접 추가하려면 해당 인쇄 원본 PDF와 실물 사진을 선택한 뒤 <b>기준색 추가·수정</b>에서 대응색을 추가합니다. 같은 색조라도 밝기와 진하기가 다른 여러 부분을 고르면 범위를 늘릴 수 있습니다.</li><li><b>PNG · 다른 이름으로 저장</b>은 오른쪽에 선택한 결과를 저장합니다. 사진 예상·표준 프루프·범위 표시·경고 화면 중 원하는 보기를 먼저 선택하세요. 원본 PDF는 수정되지 않습니다.</li><li>다른 PC에서는 이 폴더와 <b>보정 기준 내보내기</b>로 저장한 JSON을 옮깁니다. 같은 기준으로 계산하더라도 모니터마다 보이는 색은 다를 수 있습니다.</li></ol><p>강도 100%는 사진 차이의 반영량입니다. 실제 인쇄 정확도 100%를 뜻하지 않습니다.</p></dialog>
