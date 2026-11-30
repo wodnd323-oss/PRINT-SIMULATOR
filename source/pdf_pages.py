@@ -120,8 +120,7 @@ class Document:
             self.final.unlink(missing_ok=True)
             self.save(self.partial, self.record)
 
-    @staticmethod
-    def expose(record, page, roles):
+    def expose(self, record, page, roles):
         record['pages'][page-1].update({role: self.prefix+'/'+filename(page, role) for role in roles if role != 'ink'})
         if roles == PROOF:
             record['progressive']['ready_pages'] += 1
