@@ -10,7 +10,7 @@ function beginBusy(message){
   const update=()=>{
     state.busy=state.busyOperations>0;
     ['addAnchor','resetModel','quitBtn'].forEach(id=>$(id).disabled=state.busy);
-    ['savePng','openPng'].forEach(id=>$(id).disabled=state.busy||!state.preview);
+    updateExportButtons();
   };
   update();status(message,true);
   return ()=>{state.busyOperations--;update();};
@@ -42,6 +42,7 @@ async function waitJob(id){
   for(let count=0;count<1600;count++){
     const result=await request('/api/job?id='+encodeURIComponent(id));
     if(result.status==='done')return result.result;
+    if(result.status==='cancelled')return null;
     if(result.status==='error')throw Error(result.error);
     await new Promise(resolve=>setTimeout(resolve,600));
   }throw Error('변환 시간이 길어지고 있습니다. 파일을 다시 선택하기 전에 잠시 기다려 주세요.');
@@ -66,57 +67,158 @@ function latestJobRunner(){
   });
 }
 const runPreviewJob=latestJobRunner(),runInverseJob=latestJobRunner(),runCanvasSample=latestJobRunner();
-function currentPage(){return state.current.pages[state.page];}
+// Receipts can arrive after the input that started the job has changed.
+const inverseTickets={single:null,gradient:null};
+function sendInverseCancellation(ticket){
+  if(!ticket.obsolete||!ticket.receipt?.cancel_key||ticket.sent)return;
+  ticket.sent=true;
+  const {job,cancel_key}=ticket.receipt;
+  void request('/api/cancel-inverse',{payload:{job,cancel_key}}).catch(()=>{});
+}
+function cancelInverse(kind){
+  const ticket=inverseTickets[kind];
+  if(ticket){ticket.obsolete=true;sendInverseCancellation(ticket);}
+}
+async function submitInverse(kind,route,payload){
+  const ticket={obsolete:false,receipt:null,sent:false};
+  inverseTickets[kind]=ticket;
+  try{
+    ticket.receipt=await request(route,{payload:{...payload,_cancellable:true}});
+    sendInverseCancellation(ticket);
+    return await waitJob(ticket.receipt.job);
+  }finally{if(inverseTickets[kind]===ticket)inverseTickets[kind]=null;}
+}
+function currentPage(){return state.current?.pages[state.page];}
 function cmykImage(item=state.current){return item?.gamut_info?.working_mode==='CMYK';}
 function fillCases(){const select=$('caseSelect');select.replaceChildren();state.catalog.cases.forEach(c=>{const option=new Option(c.name,c.id);select.add(option);});if(state.current)select.value=state.current.id;}
 function fitImages(){return fitViewerImages();}
+function updateExportButtons(){
+  ['savePng','openPng'].forEach(id=>$(id).disabled=!state.displayOutput);
+}
+function showAsset(id,path){
+  const image=$(id);
+  if(!path){
+    image.hidden=true;
+    if(image.hasAttribute('src'))image.removeAttribute('src');
+    return;
+  }
+  const url=assetURL(path);
+  if(image.getAttribute('src')!==url)image.src=url;
+  image.hidden=false;
+}
 function paintView(){
-  if(!state.preview||!state.current)return;const mode=$('viewSelect').value;const page=currentPage();let path=state.preview.matched,title='전체색 추정 보정 후',tag='차이 반영 '+Math.round(state.preview.statistics.strength*100)+'%';
-  if(mode==='range'){path=state.preview.range;title='기준색과 새 색의 구분';tag='자주색: 새 색 외삽';}
-  if(mode==='paper'){path=page.relative;title=state.current.kind==='rgb'?(cmykImage()?'CMYK 원본의 FOGRA39 예상색':'RGB 원본의 FOGRA39 예상색'):'FOGRA39 표준 소프트 프루핑';tag='사진 보정 미적용';}
-  if(mode==='ink'){path=page.TAC300;title=state.current.kind==='rgb'?(cmykImage()?'CMYK 입력 · RGB 색역 검사 해당 없음':'CMYK 색역 초과 예상'):'총 잉크량 300% 초과';tag=cmykImage()?'CMYK에서 변환 전 RGB 색역은 판정할 수 없습니다':'자주색: 경고 표시';}
-  $('afterTitle').textContent=title;$('afterTag').textContent=tag;$('afterImage').src=assetURL(path);
-  const stats=state.preview.statistics;const percentage=value=>value==null?'—':value+'%';
-  $('nearStat').textContent=percentage(stats.near_reference_percent);$('transitionStat').textContent=percentage(stats.transition_percent);$('unknownStat').textContent=percentage(stats.unsupported_percent);
-  ['nearStat','transitionStat','unknownStat'].forEach(id=>$(id).title=stats.reference_support?.chromatic_samples?'유채색 표본 중 기준색과의 근접도입니다. 정확도나 신뢰확률이 아닙니다.':'유채색 표본이 없어 사진 기준색 지원 비율을 계산하지 않습니다.');
-  state.displayOutput={path,name:mode==='matched'?state.preview.export_name:mode==='paper'?'HARDYS_FOGRA39_standard.png':mode==='range'?'HARDYS_reference_range.png':state.current.kind==='rgb'?'HARDYS_gamut_warning.png':'HARDYS_TAC300.png'};
-  $('savePng').textContent=title+' PNG · 다른 이름으로 저장';
-  $('openPng').textContent=title+' 열기 · 직접 저장';
+  if(!state.current)return;
+  const mode=$('viewSelect').value,page=currentPage(),preview=state.preview;
+  const stats=preview?.statistics;
+  let path=preview?.matched,title='전체색 추정 보정 후',tag=stats?'차이 반영 '+Math.round(stats.strength*100)+'%':'사진 보정 준비 중';
+  if(mode==='range'){path=preview?.range;title='기준색과 새 색의 구분';tag='자주색: 새 색 외삽';}
+  if(mode==='paper'){path=page?.relative;title=state.current.kind==='rgb'?(cmykImage()?'CMYK 원본의 FOGRA39 예상색':'RGB 원본의 FOGRA39 예상색'):'FOGRA39 표준 소프트 프루핑';tag='사진 보정 미적용';}
+  if(mode==='ink'){path=page?.TAC300;title=state.current.kind==='rgb'?(cmykImage()?'CMYK 입력 · RGB 색역 검사 해당 없음':'CMYK 색역 초과 예상'):'총 잉크량 300% 초과';tag=cmykImage()?'CMYK에서 변환 전 RGB 색역은 판정할 수 없습니다':'자주색: 경고 표시';}
+  $('afterTitle').textContent=title;$('afterTag').textContent=path?tag:'결과 대기';showAsset('afterImage',path);
+  const percentage=value=>value==null?'—':value+'%';
+  $('nearStat').textContent=percentage(stats?.near_reference_percent);$('transitionStat').textContent=percentage(stats?.transition_percent);$('unknownStat').textContent=percentage(stats?.unsupported_percent);
+  ['nearStat','transitionStat','unknownStat'].forEach(id=>$(id).title=!stats?'':stats.reference_support?.chromatic_samples?'유채색 표본 중 기준색과의 근접도입니다. 정확도나 신뢰확률이 아닙니다.':'유채색 표본이 없어 사진 기준색 지원 비율을 계산하지 않습니다.');
+  state.displayOutput=path?{path,name:mode==='matched'?preview.export_name:mode==='paper'?'HARDYS_FOGRA39_standard.png':mode==='range'?'HARDYS_reference_range.png':state.current.kind==='rgb'?'HARDYS_gamut_warning.png':'HARDYS_TAC300.png'}:null;
+  updateExportButtons();$('savePng').textContent=title+' PNG · 다른 이름으로 저장';$('openPng').textContent=title+' 열기 · 직접 저장';
 }
 async function refreshPreview(){
   if(!state.current)return;
   const sequence=++state.sequence;
-  state.preview=null;state.displayOutput=null;
-  $('afterImage').hidden=true;
-  ['nearStat','transitionStat','unknownStat'].forEach(id=>$(id).textContent='—');
+  state.preview=null;paintView();
+  const source=currentPage()?.source;
+  if(!source){status(state.current.progressive?.error?'PDF 처리 확인 필요':'PDF 원본 페이지 대기 중');return;}
   const finish=beginBusy('사진 차이 반영 중…');error('');
-  const payload={asset:currentPage().source,strength:Number($('strength').value)/100};
+  const payload={asset:source,strength:Number($('strength').value)/100};
   try{const result=await runPreviewJob(async()=>{
     if(sequence!==state.sequence)return null;
     const j=await request('/api/preview',{payload});return waitJob(j.job);
-  });if(sequence!==state.sequence||!result)return;state.preview=result;paintView();$('afterImage').hidden=false;status('비교 준비 완료');}
-  catch(e){if(sequence!==state.sequence)return;state.preview=null;error(e.message);status('처리 확인 필요');}
+  });if(sequence!==state.sequence||!result)return;state.preview=result;paintView();status('비교 준비 완료');}
+  catch(e){if(sequence!==state.sequence)return;error(e.message);status('처리 확인 필요');}
   finally{finish();}
 }
-async function selectCase(id){
-  const item=state.catalog.cases.find(c=>c.id===id);if(!item)return;state.selectionSequence++;state.current=item;state.page=0;state.preview=null;$('caseSelect').value=id;$('fileTitle').textContent=item.name;
-  $('pageSelect').replaceChildren();item.pages.forEach((p,i)=>$('pageSelect').add(new Option((i+1)+' / '+item.pages.length,i)));
+function renderProfile(item){
   $('profileNote').textContent='사진 예측 입력: '+(item.source_profile_description||item.gamut_info?.source_profile||'sRGB')+' → sRGB · FOGRA39 표준 검사는 별도'+(item.source_profile_note?' · '+item.source_profile_note:'')+(item.gamut_info?.profile_assumed?' · 내장 ICC 없음/부적합: 표시한 프로파일 가정':'');
   if(item.warnings?.length)$('profileNote').textContent+=' · '+item.warnings.join(' ');
   if(item.gamut_info?.input_warnings?.length)$('profileNote').textContent+=' · '+item.gamut_info.input_warnings.join(' ');
+}
+function renderPdfProgress(item,notice=''){
+  const progress=item.progressive,display=$('pdfProgress');
+  display.hidden=!progress;
+  if(!progress){display.textContent='';return;}
+  const pages=item.pages;
+  const details=['준비 완료 '+progress.ready_pages+' / '+pages.length+'쪽'];
+  if(progress.error)details.push('PDF 처리 오류: '+progress.error);
+  else if(notice)details.push(notice);
+  else if(progress.active_page)details.push(progress.active_page+'쪽 처리 중');
+  const page=pages[state.page];
+  details.push((state.page+1)+'쪽 '+(page?.relative&&page?.TAC300?'프루프·잉크량 준비됨':page?.source?'원본 준비됨 · 프루프 대기':'원본 대기'));
+  const summary=details.join(' · ');
+  if(display.textContent!==summary)display.textContent=summary;
+}
+let pdfWatch=0;
+async function watchPdf(id,watch){
+  let delay=600;
+  while(watch===pdfWatch&&state.current?.id===id&&state.current.progressive&&!state.current.progressive.complete&&!state.current.progressive.error){
+    await new Promise(resolve=>setTimeout(resolve,delay));
+    if(watch!==pdfWatch)return;
+    try{
+      const next=await request('/api/pdf-status?id='+encodeURIComponent(id));
+      if(watch!==pdfWatch||state.current?.id!==id||next.id!==id)return;
+      const previous=currentPage(),index=state.catalog.cases.findIndex(item=>item.id===id);
+      if(index>=0)state.catalog.cases[index]=next;
+      state.current=next;renderPdfProgress(next);delay=600;
+      if(previous?.source!==currentPage()?.source){
+        showAsset('beforeImage',currentPage()?.source);void refreshPreview();
+      }else if(previous?.relative!==currentPage()?.relative||previous?.TAC300!==currentPage()?.TAC300){paintView();}
+      if(next.progressive?.error||next.progressive?.complete||!next.progressive)renderProfile(next);
+    }catch(e){
+      if(watch!==pdfWatch)return;
+      renderPdfProgress(state.current,'진행 상태 재연결 중 · '+e.message);
+      delay=Math.min(delay*2,8000);
+    }
+  }
+}
+function showSelectedPage(){
+  clearPicks();showAsset('beforeImage',currentPage()?.source);renderPdfProgress(state.current);
+  return refreshPreview();
+}
+async function changePage(index){
+  const item=state.current;
+  if(!item?.pages[index])return;
+  state.selectionSequence++;state.page=index;
+  if(item.progressive&&!item.progressive.complete&&!item.progressive.error&&!currentPage().TAC300){
+    queuePdfPriority(item.id,index+1);
+  }
+  await showSelectedPage();
+}
+const runPriority=latestJobRunner();
+function queuePdfPriority(id,page){
+  const watch=pdfWatch;
+  void runPriority(async()=>{
+    if(watch!==pdfWatch||state.current?.id!==id||state.page+1!==page)return;
+    await request('/api/pdf-priority',{payload:{id,page}});
+  }).catch(e=>{
+    if(watch===pdfWatch&&state.current?.id===id&&state.page+1===page)renderPdfProgress(state.current,e.message);
+  });
+}
+async function selectCase(id){
+  const item=state.catalog.cases.find(c=>c.id===id);if(!item)return;
+  state.selectionSequence++;state.current=item;state.page=0;state.preview=null;$('caseSelect').value=id;$('fileTitle').textContent=item.name;
+  $('pageSelect').replaceChildren();item.pages.forEach((p,i)=>$('pageSelect').add(new Option((i+1)+' / '+item.pages.length,i)));
+  $('pageSelect').value='0';renderProfile(item);
   $('viewSelect').options[3].textContent=item.kind==='rgb'?(cmykImage(item)?'CMYK 입력 · RGB 색역 검사 해당 없음':'RGB 원본의 CMYK 색역 초과'):'총 잉크량 300% 초과';
-  $('beforeImage').src=assetURL(currentPage().source);clearPicks();await refreshPreview();
+  const watch=++pdfWatch;
+  void watchPdf(id,watch);await showSelectedPage();
 }
 async function importFile(file,kind='auto'){
   if(!file)return;
   if(kind==='auto')kind=/\.pdf$/i.test(file.name)?'pdf':/\.(png|jpe?g)$/i.test(file.name)?'rgb':null;
   if(!kind){error('PDF, PNG 또는 JPG 파일을 선택해 주세요.');return;}
   if(file.size>220*1024*1024){error('220MB 이하 파일을 선택해 주세요.');return;}
-  if(state.busy){error('현재 작업이 끝난 뒤 파일을 선택해 주세요.');return;}
-  const selection=state.selectionSequence;
+  const selection=++state.selectionSequence;
   const finish=beginBusy(kind==='pdf'?'원본 프로파일 해석 및 별도 표준 프루핑 중…':'이미지 형식 및 인쇄색 확인 중…');error('');
-  try{const j=await request('/api/'+kind+'?name='+encodeURIComponent(file.name),{body:file,type:kind==='pdf'?'application/pdf':file.type||'application/octet-stream'});const record=await waitJob(j.job);const prior=state.catalog.cases.findIndex(c=>c.id===record.id);if(prior>=0)state.catalog.cases[prior]=record;else state.catalog.cases.push(record);fillCases();if(selection!==state.selectionSequence)return true;await selectCase(record.id);if(state.current===record&&record.gamut_info)status(record.gamut_info.gamut_check_applicable===false?'CMYK 이미지 비교 준비 완료':'색역 초과 예상 '+record.gamut_info.gamut_alarm_percent+'%');return true;}
-  catch(e){error(e.message);status('파일 확인 필요');return false;}finally{finish();}
+  try{const j=await request('/api/'+kind+(kind==='pdf'?'?progressive=1&name=':'?name=')+encodeURIComponent(file.name),{body:file,type:kind==='pdf'?'application/pdf':file.type||'application/octet-stream'});const record=await waitJob(j.job);const prior=state.catalog.cases.findIndex(c=>c.id===record.id);if(prior>=0)state.catalog.cases[prior]=record;else state.catalog.cases.push(record);fillCases();if(selection!==state.selectionSequence)return true;await selectCase(record.id);if(state.current===record&&record.gamut_info)status(record.gamut_info.gamut_check_applicable===false?'CMYK 이미지 비교 준비 완료':'색역 초과 예상 '+record.gamut_info.gamut_alarm_percent+'%');return true;}
+  catch(e){if(selection===state.selectionSequence){error(e.message);status('파일 확인 필요');}return false;}finally{finish();}
 }
 function clearPicks(){state.pickSequence.source++;state.pickSequence.target++;state.sourcePick=null;state.targetPick=null;['source','target'].forEach(side=>{$(side+'Swatch').style.background='white';$(side+'Value').textContent=side==='source'?'왼쪽 그림을 클릭하세요':'기준 사진을 클릭하세요';});}
 function paintAnchors(){
@@ -156,7 +258,7 @@ async function saveCalibration(document=state.calibration,route='/api/calibratio
   state.calibrationQueue=save.catch(()=>false);return save;
 }
 async function pick(event,side){
-  if(!$('pickMode').checked||state.busy)return;const im=event.currentTarget,rect=im.getBoundingClientRect();if(im.complete===false||!im.naturalWidth||!rect.width||!rect.height)return;
+  if(!$('pickMode').checked||(side==='source'&&!currentPage()?.source))return;const im=event.currentTarget,rect=im.getBoundingClientRect();if(im.complete===false||!im.naturalWidth||!rect.width||!rect.height)return;
   const x=Math.floor((event.clientX-rect.left)/rect.width*im.naturalWidth),y=Math.floor((event.clientY-rect.top)/rect.height*im.naturalHeight);
   const asset=side==='source'?currentPage().source:state.photo,sequence=++state.pickSequence[side];
   state[side+'Pick']=null;
@@ -175,7 +277,7 @@ async function saveBlob(blob,name,mime){
   }
   const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),15000);status('브라우저 저장 창을 확인하세요');
 }
-function resetInverseResult(){state.inverseSequence++;state.inverse=null;$('inverseResult').hidden=true;$('inverseError').textContent='';}
+function resetInverseResult(){cancelInverse('single');state.inverseSequence++;state.inverse=null;$('inverseResult').hidden=true;$('inverseError').textContent='';}
 function invalidatePredictions(){resetInverseResult();gradientResetResult();resetColorResult();}
 function correctionLabel(r){return r.model_mode==='icc'?'사진 보정 미적용':'사진 보정 '+Math.round(r.strength*100)+'%';}
 function predictionModeLabel(r){return r.model_mode==='icc'?'FOGRA39 표준 프루프':'전달본 기준 사진 모델';}
@@ -255,6 +357,7 @@ function inverseText(r){
     '수치 검색에서 찾은 가까운 후보이며, 실제 인쇄의 정확도나 전역 최적해를 보장하지 않습니다. 새 색의 사진 보정은 외삽 추정입니다. ΔE76의 2·5 구분은 프로그램 안내 기준입니다.'].join('\n');
 }
 async function runInverse(){
+  if(gradientState.running)gradientResetResult();
   resetInverseResult();
   const sequence=state.inverseSequence;
   try{
@@ -265,7 +368,7 @@ async function runInverse(){
     const r=await runInverseJob(async()=>{
       if(state.pendingCalibration)await state.calibrationQueue;
       if(sequence!==state.inverseSequence)return null;
-      const j=await request('/api/inverse',{payload});return waitJob(j.job);
+      return submitInverse('single','/api/inverse',payload);
     });
     if(sequence!==state.inverseSequence||!r)return;
     state.inverse=r;const c=r.cmyk_result,g=r.rgb_result;
@@ -285,8 +388,9 @@ function bind(){
   bindViewer();
   bindGradient();
   $('inverseDialogBtn').onclick=()=>{$('inverseDialog').showModal();invalidatePredictions();};$('closeInverse').onclick=()=>$('inverseDialog').close();
+  $('inverseDialog').addEventListener('close',()=>{resetInverseResult();gradientResetResult();});
   $('calculateInverse').onclick=runInverse;$('inversePicker').oninput=()=>{$('inverseHex').value=$('inversePicker').value;runInverse();};
-  $('inverseHex').oninput=()=>{resetInverseResult();if(/^#[0-9a-f]{6}$/i.test($('inverseHex').value.trim()))runInverse();};$('inverseHex').onkeydown=e=>{if(e.key==='Enter')runInverse();};
+  $('inverseHex').oninput=()=>{if(gradientState.running)gradientResetResult();resetInverseResult();if(/^#[0-9a-f]{6}$/i.test($('inverseHex').value.trim()))runInverse();};$('inverseHex').onkeydown=e=>{if(e.key==='Enter')runInverse();};
   ['inverseMode','inverseTac'].forEach(id=>$(id).onchange=resetInverseResult);
   $('saveInverseTxt').onclick=async()=>{try{if(state.inverse)await saveBlob(new Blob([inverseText(state.inverse)],{type:'text/plain'}),'HARDYS_inverse_color.txt','text/plain');}catch(e){$('inverseError').textContent=e.message;}};
   $('checkRecommendedRgb').onclick=()=>verifyRecommendedColor('rgb');$('checkRecommendedCmyk').onclick=()=>verifyRecommendedColor('cmyk');
@@ -294,7 +398,7 @@ function bind(){
   $('reconnectBtn').onclick=async()=>{try{await session();error('');if(!state.current){window.location.reload();return;}await refreshPreview();}catch(e){error(e.message);}};
   $('quitBtn').onclick=async()=>{try{await request('/api/shutdown',{payload:{}});status('프로그램 종료됨');error('프로그램을 종료했습니다. 다음에는 START.cmd를 실행해 주세요.');}catch(e){error(e.message);}};
   $('pdfInput').onchange=e=>{const file=e.target.files[0];e.target.value='';importFile(file);};$('rgbInput').onchange=e=>{const file=e.target.files[0];e.target.value='';importFile(file,'rgb');};
-  $('caseSelect').onchange=e=>selectCase(e.target.value);$('pageSelect').onchange=async e=>{state.selectionSequence++;state.page=Number(e.target.value);$('beforeImage').src=assetURL(currentPage().source);clearPicks();await refreshPreview();};
+  $('caseSelect').onchange=e=>selectCase(e.target.value);$('pageSelect').onchange=e=>changePage(Number(e.target.value));
   $('zoomSelect').onchange=fitImages;['beforeImage','afterImage'].forEach(id=>$(id).onload=fitImages);
   $('strength').oninput=()=>{$('strengthValue').textContent=$('strength').value+'%';resetColorResult();};$('strength').onchange=()=>{resetInverseResult();refreshPreview();if($('colorDialog').open)checkColor(state.colorKind);};$('viewSelect').onchange=paintView;
   $('rangeBtn').onclick=()=>{$('viewSelect').value=$('viewSelect').value==='range'?'matched':'range';paintView();};
@@ -326,8 +430,8 @@ function bind(){
       $('anchorLabel').value='';clearPicks();
     }
   };
-  $('savePng').onclick=async()=>{if(!state.preview)return;try{const selected=state.displayOutput;const response=await fetch(assetURL(selected.path));if(!response.ok)throw Error('결과 PNG를 읽지 못했습니다. 다시 계산해 주세요.');await saveBlob(await response.blob(),selected.name,'image/png');}catch(e){error(e.message);}};
-  $('openPng').onclick=()=>{if(state.preview)window.open(assetURL(state.displayOutput.path),'_blank','noopener');};
+  $('savePng').onclick=async()=>{const selected=state.displayOutput;if(!selected)return;try{const response=await fetch(assetURL(selected.path));if(!response.ok)throw Error('결과 PNG를 읽지 못했습니다. 다시 계산해 주세요.');const blob=await response.blob();if(selected.path!==state.displayOutput?.path||selected.name!==state.displayOutput.name)return;await saveBlob(blob,selected.name,'image/png');}catch(e){error(e.message);}};
+  $('openPng').onclick=()=>{if(state.displayOutput)window.open(assetURL(state.displayOutput.path),'_blank','noopener');};
   $('saveModel').onclick=async()=>{try{if(state.pendingCalibration)await state.calibrationQueue;await saveBlob(new Blob([JSON.stringify(state.calibration,null,2)],{type:'application/json'}),'HARDYS_photo_calibration.json','application/json');}catch(e){error(e.message);}};
   $('loadModel').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const doc=JSON.parse(await f.text());if(!Array.isArray(doc.anchors))throw Error('올바른 보정 기준 JSON이 아닙니다.');await saveCalibration(doc);}catch(e){error(e.message);}};
   $('resetModel').onclick=async()=>{try{await saveCalibration({},'/api/reset');}catch(e){error(e.message);}};
