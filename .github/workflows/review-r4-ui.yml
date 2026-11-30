@@ -1,0 +1,25 @@
+name: R4 UI Windows state tests
+on:
+  push:
+    branches: [review/r4-ui]
+permissions:
+  contents: read
+jobs:
+  ui:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run UI state and race tests
+        env:
+          HARDYS_APP: source
+        run: node verification/v11_2_followup/test_ui.cjs
+      - name: Keep test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r4-ui-state
+          path: verification/v11_2_followup/ui_state_results.json
