@@ -115,15 +115,16 @@ class Document:
                     break
                 for role in roles:
                     self.checks[page-1][role] = hashes[role]
-                self.expose(page, roles)
+                self.expose(self.record, page, roles)
         if self.record['progressive']['ready_pages'] != self.record['page_count']:
             self.final.unlink(missing_ok=True)
             self.save(self.partial, self.record)
 
-    def expose(self, page, roles):
-        self.record['pages'][page-1].update({role: self.prefix+'/'+filename(page, role) for role in roles if role != 'ink'})
+    @staticmethod
+    def expose(record, page, roles):
+        record['pages'][page-1].update({role: self.prefix+'/'+filename(page, role) for role in roles if role != 'ink'})
         if roles == PROOF:
-            self.record['progressive']['ready_pages'] += 1
+            record['progressive']['ready_pages'] += 1
 
     def pending(self):
         pages = self.record['pages']
@@ -224,12 +225,15 @@ class ProgressivePDF:
         try:
             doc.render_stage(page, roles)
             with self.lock:
-                doc.expose(page, roles)
-                doc.record['progressive']['active_page'] = None
-                more = doc.pending() is not None
                 snapshot = copy.deepcopy(doc.record)
-            if more:
-                doc.save(doc.partial, snapshot)
+            doc.expose(snapshot, page, roles)
+            snapshot['progressive']['active_page'] = None
+            # An anchor can be saved as soon as status exposes this source.
+            # Publish its durable provenance before making it visible to HTTP.
+            doc.save(doc.partial, snapshot)
+            with self.lock:
+                doc.record = snapshot
+            if snapshot['progressive']['ready_pages'] < snapshot['page_count']:
                 self.schedule(doc)
             else:
                 complete = doc.finish()

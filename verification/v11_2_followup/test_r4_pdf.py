@@ -88,7 +88,12 @@ def exercise(root, app, before):
     assert not orphan.exists()
     assert len(record['pages']) == 6 and all(not p for p in record['pages'])
     assert not record['progressive']['complete'] and len(mgr.records()) == 1
-    tick()
+    def observe_commit(path, snapshot):
+        if path.name == 'partial_record.json' and 'source' in snapshot['pages'][0]:
+            assert 'source' not in mgr.status(identifier)['pages'][0]
+        atomic_json(path, snapshot)
+    with patch.object(mgr.docs[mgr.key(identifier)], 'save', observe_commit):
+        tick()
     first_source = time.perf_counter()-started
     assert set(mgr.status(identifier)['pages'][0]) == {'source'}
     # With the last page requested, the next worker boundary must jump to it.
