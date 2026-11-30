@@ -1,5 +1,5 @@
 """Read a target gradient and jointly fit printable RGB gradient stops."""
-import filecmp,hashlib,json,math,pathlib,itertools,secrets,tempfile
+import filecmp,hashlib,json,math,pathlib,itertools,tempfile
 import numpy as np
 from PIL import Image,ImageCms
 from color_model import rgb_to_lab,save_srgb
@@ -186,11 +186,43 @@ def _analyze(filename,payload):
 def publish_gradient(stage, destination, begin_publish):
     """Expose only a fully validated set; keep previously returned paths intact."""
     files = sorted(stage.iterdir())
+    signatures = {}
+
+    def image_signature(image):
+        # LittleCMS stamps the creation time into each session's sRGB profile.
+        # Compare the RGB pixels and every other profile byte and PNG metadata field.
+        image.load()
+        metadata = image.info.copy()
+        profile = metadata.pop('icc_profile', b'') or b''
+        profile = profile[:24] + profile[36:] if len(profile) >= 128 else profile
+        header = repr((image.mode, image.size, sorted(metadata.items()))).encode('utf8')
+        return (hashlib.sha256(header).digest() + hashlib.sha256(profile).digest()
+                + hashlib.sha256(image.tobytes()).digest())
+
+    def staged_image(path):
+        if path not in signatures:
+            with Image.open(path) as image:
+                signatures[path] = (image.mode, image.size, image_signature(image))
+        return signatures[path]
+
+    def same_file(path, existing):
+        if not existing.is_file():
+            return False
+        if filecmp.cmp(path, existing, shallow=False):
+            return True
+        mode, size, signature = staged_image(path)
+        try:
+            with Image.open(existing) as image:
+                return (image.format == 'PNG' and image.mode == mode and image.size == size
+                        and image_signature(image) == signature)
+        except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+            return False
+
     def identical(folder):
         if not folder.is_dir() or {item.name for item in folder.iterdir()} != {item.name for item in files}:
             return False
-        return all((folder / path.name).is_file() and filecmp.cmp(path, folder / path.name, shallow=False)
-                   for path in files)
+        return all(same_file(path, folder / path.name) for path in files)
+
     if destination.exists():
         if identical(destination):
             if begin_publish is not None:
@@ -200,12 +232,14 @@ def publish_gradient(stage, destination, begin_publish):
         # Content-based suffix lets repeat requests reuse the completed replacement.
         digest = hashlib.sha256()
         for path in files:
-            with path.open('rb') as stream:
-                digest.update(path.name.encode())
-                digest.update(hashlib.file_digest(stream, 'sha256').digest())
-        destination = destination.with_name(destination.name + '_' + digest.hexdigest()[:20])
-        if destination.exists() and not identical(destination):
-            destination = destination.with_name(destination.name + '_' + secrets.token_hex(8))
+            digest.update(path.name.encode())
+            digest.update(staged_image(path)[2])
+        alternate = destination.with_name(destination.name + '_' + digest.hexdigest()[:20])
+        destination = alternate
+        suffix = 1
+        while destination.exists() and not identical(destination):
+            destination = alternate.with_name(alternate.name + '_' + str(suffix))
+            suffix += 1
     if begin_publish is not None:
         begin_publish()
     if not destination.exists():
