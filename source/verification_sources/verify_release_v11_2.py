@@ -65,9 +65,13 @@ def main():
     parser.add_argument('--native-gs', action='store_true', help='Development comparison only; never a Windows release gate.')
     parser.add_argument('--review-r2', action='store_true', help='Verify the follow-up R2 candidate against the original reference inputs.')
     parser.add_argument('--review-r3', action='store_true', help='Verify R3 against the original reference inputs.')
+    parser.add_argument('--review-r4', action='store_true', help='Verify R4 against the original reference inputs.')
     args = parser.parse_args()
-    followup = args.review_r2 or args.review_r3
-    revision = '11.2-followup-20261130-r3' if args.review_r3 else ('11.2-followup-20261130-r2' if args.review_r2 else '11.2')
+    selected = [n for n in (2, 3, 4) if getattr(args, f'review_r{n}')]
+    if len(selected) > 1:
+        parser.error('Select one candidate revision.')
+    followup = bool(selected)
+    revision = f'11.2-followup-20261130-r{selected[0]}' if followup else '11.2'
     started = time.monotonic()
     result = {'schema_version': 1, 'revision': revision,
               'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),

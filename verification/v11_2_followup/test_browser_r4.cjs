@@ -13,7 +13,7 @@ const python = path.join(app, 'runtime/python/python.exe');
 const timeout = 180_000;
 const localLogId = crypto.randomBytes(16).toString('hex');
 const logFile = path.join(app, 'state', 'startup_' + localLogId + '.log');
-const pages = 9;
+const pages = 12;
 const pdfName = 'r4-pages-' + localLogId + '.pdf';
 const report = { passed: [], all_pass: false };
 fs.mkdirSync(evidence, { recursive: true });
@@ -105,14 +105,18 @@ async function cancelSingle(page, url) {
     const cancellationMs = Date.now() - started;
     await page.waitForFunction(() => !document.querySelector('#inverseResult').hidden &&
       document.querySelector('#inverseTargetValue').textContent.toUpperCase() === '#D2DCE6');
+    const finalVisibleMs = Date.now() - started;
     const shown = await page.evaluate(() => state.inverse);
     assert.deepEqual(shown.target_rgb, [210, 220, 230]);
     assert.equal(calls.length, 2);
     page.off('response', observe);
+    const standaloneStart = Date.now();
     const expected = await standalone(page, url, '/api/inverse', last.request().postDataJSON());
+    const standaloneMs = Date.now() - standaloneStart;
     assert.deepEqual(shown, expected);
     report.passed.push({ flow: 'supersede running single-color inverse', submissions: 2,
-      old_terminal: old.status, final_equals_standalone: true, cancel_and_schedule_ms: cancellationMs });
+      old_terminal: old.status, final_equals_standalone: true, cancel_and_schedule_ms: cancellationMs,
+      last_input_to_visible_ms: finalVisibleMs, same_inputs_standalone_api_ms: standaloneMs });
   } finally {
     page.off('response', observe);
   }
@@ -166,21 +170,26 @@ async function cancelGradient(page, url) {
   assert.deepEqual(gradientExports(), before);
   assert(await page.locator('#gradientResult').isHidden());
   await page.locator('#targetImageTool').selectOption('auto');
+  const finalStart = Date.now();
   const [last] = await Promise.all([
     page.waitForResponse(r => routeIs(r, '/api/inverse-gradient')),
     page.locator('#calculateGradient').click()
   ]);
   await page.waitForFunction(() => gradientState.result && !gradientState.running && !document.querySelector('#gradientResult').hidden);
+  const finalVisibleMs = Date.now() - finalStart;
   const shown = await page.evaluate(() => gradientState.result);
   const files = [shown.target_preview, shown.two_stop.input_preview, shown.two_stop.predicted_preview];
   if (shown.three_stop) files.push(shown.three_stop.input_preview, shown.three_stop.predicted_preview);
   const digests = pixelHashes(files);
+  const standaloneStart = Date.now();
   const expected = await standalone(page, url, '/api/inverse-gradient', last.request().postDataJSON());
+  const standaloneMs = Date.now() - standaloneStart;
   assert.deepEqual(shown, expected);
   assert.deepEqual(pixelHashes(files), digests);
   await page.locator('#closeInverse').click();
   report.passed.push({ flow: 'supersede running gradient', old_terminal: old.status, old_published_exports: 0,
-    cancellation_ms: cancelledMs, final_equals_standalone: true, decoded_pngs: digests });
+    cancellation_ms: cancelledMs, last_click_to_visible_ms: finalVisibleMs, same_inputs_standalone_api_ms: standaloneMs,
+    final_equals_standalone: true, decoded_pngs: digests });
 }
 
 async function pdfStatus(page, url, id) {
@@ -193,6 +202,7 @@ async function pdfStatus(page, url, id) {
 
 async function progressivePdf(page, url) {
   await page.locator('#viewSelect').selectOption('paper');
+  const importStart = Date.now();
   const [start] = await Promise.all([
     page.waitForResponse(r => routeIs(r, '/api/pdf') && new URL(r.url()).searchParams.get('progressive') === '1'),
     page.locator('#pdfInput').setInputFiles(path.join(evidence, pdfName))
@@ -203,6 +213,7 @@ async function progressivePdf(page, url) {
     return state.current?.pages?.length === n && state.page === 0 && shown.complete && shown.naturalWidth > 0 &&
       !shown.hidden && !!state.current.pages[0].source && decodeURIComponent(new URL(shown.src).pathname).endsWith('/' + state.current.pages[0].source);
   }, pages);
+  const firstSourceMs = Date.now() - importStart;
   const id = await page.evaluate(() => state.current.id);
   const initial = await pdfStatus(page, url, id);
   assert.equal(initial.progressive.complete, false);
@@ -217,6 +228,7 @@ async function progressivePdf(page, url) {
       };
     }), { once: true });
   });
+  const pageChange = Date.now();
   const [priority] = await Promise.all([
     page.waitForResponse(r => routeIs(r, '/api/pdf-priority') && r.request().postDataJSON().page === pages),
     page.locator('#pageSelect').selectOption(String(pages - 1))
@@ -238,6 +250,7 @@ async function progressivePdf(page, url) {
       decodeURIComponent(new URL(after.src).pathname).endsWith('/' + asset) && !document.querySelector('#savePng').disabled &&
       !document.querySelector('#openPng').disabled;
   }, proof);
+  const selectedProofMs = Date.now() - pageChange;
   const partial = await pdfStatus(page, url, id);
   assert.equal(partial.progressive.complete, false);
   await page.locator('#viewerZoomIn').click();
@@ -267,11 +280,14 @@ async function progressivePdf(page, url) {
     const row = await pdfStatus(page, url, id);
     return row.progressive.complete && row;
   }, 'all PDF pages');
+  const allReadyMs = Date.now() - importStart;
   assert.equal(completed.progressive.ready_pages, pages);
   assert(completed.pages.every(p => p.source && p.relative && p.TAC300));
   assert.equal(await page.locator('#pageSelect').inputValue(), String(pages - 1));
   report.passed.push({ flow: 'real progressive multi-page PDF', page_count: pages, initial_ready: initial.progressive.ready_pages,
     selected_page: pages, ready_at_selected_proof: selected.progressive.ready_pages, ready_at_export: endOfExport.progressive.ready_pages,
+    initial_file_to_visible_source_ms: firstSourceMs, selection_to_visible_proof_ms: selectedProofMs,
+    file_to_all_pages_complete_ms: allReadyMs, first_source_to_all_pages_ms: allReadyMs - firstSourceMs,
     completed_ready: completed.progressive.ready_pages, gated_old_images_and_export: true, zoom_pan_fit: true, exported_exact_proof: true });
   return id;
 }
@@ -285,11 +301,11 @@ async function localPerformance(page, url, id) {
   ]);
   assert.equal(start.status(), 200);
   await page.waitForFunction(() => document.querySelector('#performanceStatus').textContent.includes('점검 완료'));
-  assert((await page.locator('#performanceRows tr').count()) >= 5);
+  assert((await page.locator('#performanceRows tr').count()) === 6);
   const res = await page.request.get(url + '/api/performance/latest');
   assert.equal(res.status(), 200);
   const result = (await res.json()).report;
-  for (const key of ['case7_pdf_import','cold_preview','warm_preview','strength_change','gradient_inverse']) {
+  for (const key of ['case7_pdf_import','cold_preview','warm_preview','strength_change','png_copy','gradient_inverse']) {
     const measurement = result.measurements[key];
     assert(Number.isFinite(measurement.elapsed_seconds) && measurement.elapsed_seconds > 0, key + ' elapsed time');
     assert(Number.isFinite(measurement.cpu_seconds) && measurement.cpu_seconds >= 0, key + ' CPU time');
@@ -301,17 +317,13 @@ async function localPerformance(page, url, id) {
   assert.deepEqual(JSON.parse(fs.readFileSync(downloaded, 'utf8')), result);
   assert.equal(await page.evaluate(() => JSON.stringify(state.calibration)), calibration);
   assert.equal(await page.evaluate(() => state.current.id), id);
-  const directory = path.join(app, 'state', 'performance');
-  const diskMatch = fs.readdirSync(directory).filter(p => p.endsWith('.json')).some(p => {
-    try { assert.deepEqual(JSON.parse(fs.readFileSync(path.join(directory, p), 'utf8')), result); return true; }
-    catch { return false; }
-  });
-  assert(diskMatch, 'same performance report must exist in the bundled application state');
+  assert.equal(path.posix.dirname(result.report_file), 'state/performance');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(app, result.report_file), 'utf8')), result);
   await page.screenshot({ path: path.join(evidence, 'performance-dialog.png') });
   await page.reload();
   await page.waitForFunction(() => state.current && !state.busy);
   await page.locator('#openPerformance').click();
-  await page.waitForFunction(() => document.querySelectorAll('#performanceRows tr').length >= 5 &&
+  await page.waitForFunction(() => document.querySelectorAll('#performanceRows tr').length === 6 &&
     !document.querySelector('#savePerformance').disabled);
   report.passed.push({ flow: 'local performance button, persisted measurements, export and reopen',
     measurements: result.measurements, peak_working_set_mib: result.peak_working_set_mib, revision: result.revision });

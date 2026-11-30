@@ -53,14 +53,34 @@ def model_doc():
     with LOCK:return validate_model(load_json(MODEL_PATH))
 
 def render_records(current_revision=True):
-    records=[]
-    for p in (BASE/'renders').glob('*/record.json'):
+    records = []
+    renders = BASE / 'renders'
+    paths = list(renders.glob('*/record.json'))
+    if not current_revision:
+        paths.extend(renders.glob('*/partial_record.json'))
+    for path in paths:
         try:
-            record=load_json(p)
-            if isinstance(record,dict) and record.get('pipeline')==PIPELINE and (not current_revision or record.get('render_revision')==REVISION) and isinstance(record.get('pages'),list) and record['pages'] and all(isinstance(page,dict) and 'source' in page for page in record['pages']):records.append(record)
-        except (OSError,ValueError,TypeError,KeyError):continue
+            record = load_json(path)
+            pages = record.get('pages') if isinstance(record, dict) else None
+            if (record.get('pipeline') != PIPELINE or not isinstance(pages, list) or not pages
+                    or not all(isinstance(page, dict) for page in pages)):
+                continue
+            if current_revision and record.get('render_revision') != REVISION:
+                continue
+            ready = [bool(page.get('source')) for page in pages]
+            if all(ready) or (path.name == 'partial_record.json' and any(ready)):
+                records.append(record)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    if PDF_PAGES is not None:
+        active = PDF_PAGES.records()
+        if not current_revision:
+            return records + active
+        active_ids = {record['id'] for record in active}
+        records = [record for record in records if record.get('id') not in active_ids] + active
     return records
 
+PDF_PAGES = None
 initialize_model()
 def public_file(name, allowed):
     if not isinstance(name, str) or not name:
@@ -147,30 +167,107 @@ def source_spaces(reader):
 MAX_COMPLETED_JOBS = 128
 
 
+class InverseCancelled(Exception):
+    """Normal completion of a superseded request, not a processing error."""
+
+
+class InverseTicket:
+    def __init__(self):
+        self.key = secrets.token_hex(24)
+        self.requested = threading.Event()
+        self.committing = False
+        self.future = None
+
+    def check(self):
+        if self.requested.is_set():
+            raise InverseCancelled()
+
+    def begin_publish(self):
+        # Cancellation and publication have a single ordering. Once a complete
+        # result enters publication, later cancellation cannot undo its files.
+        with LOCK:
+            self.check()
+            self.committing = True
+
+
+_inverse_tickets = {}
+
+
 def finish_job(job_id, result):
     with LOCK:
+        _inverse_tickets.pop(job_id, None)
         JOBS[job_id] = result
-        completed = [key for key, value in JOBS.items() if value['status'] in ('done', 'error') and key != job_id]
+        completed = [key for key, value in JOBS.items()
+                     if value['status'] in ('done', 'error', 'cancelled') and key != job_id]
         for key in completed[:max(0, len(completed) + 1 - MAX_COMPLETED_JOBS)]:
             del JOBS[key]
 
 
-def job_run(job_id,callback):
-    with LOCK:JOBS[job_id]={'status':'running'}
+def job_run(job_id, callback, ticket=None):
+    with LOCK:
+        if ticket is not None and ticket.requested.is_set():
+            return  # A cancel while queued already installed the terminal record.
+        JOBS[job_id] = {'status':'running'}
     try:
-        result=callback()
-        finish_job(job_id, {'status':'done','result':result})
+        result = callback()
+        with LOCK:
+            if ticket is not None:
+                ticket.check()
+            finish_job(job_id, {'status':'done', 'result':result})
+    except InverseCancelled:
+        finish_job(job_id, {'status':'cancelled'})
     except Exception as error:
         finish_job(job_id, {'status':'error','error':str(error)})
         try:
             (BASE/'state/last_error.txt').write_text(traceback.format_exc(),encoding='utf8')
         except OSError:
             pass
-def job(callback):
-    identifier=secrets.token_hex(8)
-    with LOCK:JOBS[identifier]={'status':'queued'}
-    POOL.submit(job_run,identifier,callback)
-    return {'job':identifier}
+
+
+def job(callback, ticket=None):
+    identifier = secrets.token_hex(8)
+    response = {'job':identifier}
+    with LOCK:
+        JOBS[identifier] = {'status':'queued'}
+        try:
+            future = POOL.submit(job_run, identifier, callback, ticket)
+        except RuntimeError:
+            del JOBS[identifier]
+            raise
+        if ticket is not None:
+            ticket.future = future
+            _inverse_tickets[identifier] = ticket
+            response['cancel_key'] = ticket.key
+    return response
+
+
+def cancel_inverse(payload):
+    identifier = payload.get('job')
+    key = payload.get('cancel_key')
+    if not isinstance(identifier, str) or not isinstance(key, str) or not key.isascii():
+        return {'accepted':False}
+    with LOCK:
+        ticket = _inverse_tickets.get(identifier)
+        if ticket is None or ticket.committing or not secrets.compare_digest(ticket.key, key):
+            return {'accepted':False}
+        ticket.requested.set()
+        if JOBS[identifier]['status'] == 'queued':
+            ticket.future.cancel()
+            finish_job(identifier, {'status':'cancelled'})
+        return {'accepted':True}
+
+
+def inverse_job(fn, payload, model, *, filename=None):
+    """Strip transport metadata so cancellation cannot influence numerical results or cache keys."""
+    args = (payload, model) if filename is None else (filename, payload, model)
+    if payload.pop('_cancellable', False) is not True:
+        return job(lambda: fn(*args))
+    ticket = InverseTicket()
+    options = {'checkpoint':ticket.check}
+    if filename is not None:
+        options['begin_publish'] = ticket.begin_publish
+    return job(lambda: fn(*args, **options), ticket)
+
 
 def store_upload(stream, length, suffix, require_pdf=False):
     """Keep queued uploads on disk and publish only complete files."""
@@ -242,6 +339,15 @@ def render_pdf_upload(pdf, digest, name):
             record[field] = info[field]
     write_json(directory/'record.json',record)
     return record
+
+def pdf_pages():
+    global PDF_PAGES
+    with LOCK:
+        if PDF_PAGES is None:
+            from pdf_pages import ProgressivePDF
+            PDF_PAGES = ProgressivePDF(lambda: BASE, lambda callback: POOL.submit(callback), source_spaces, write_json)
+        return PDF_PAGES
+
 
 def import_rgb(data,name):
     path, digest = store_upload(io.BytesIO(data), len(data), pathlib.Path(name).suffix.lower())
@@ -427,6 +533,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 key=urllib.parse.parse_qs(url.query).get('id',[''])[0]
                 with LOCK:result=JOBS.get(key,{'status':'error','error':'작업을 찾을 수 없습니다.'})
                 return self.send_json(result)
+            if route=='/api/pdf-status':
+                identifier=urllib.parse.parse_qs(url.query).get('id',[''])[0]
+                return self.send_json(pdf_pages().status(identifier))
+            if route=='/api/performance/latest':
+                from performance_check import latest_report
+                return self.send_json({'report':latest_report()})
             if route=='/api/model':return self.send_json(model_doc())
             if route in ['/','/index.html']:
                 data=(BASE/'web/index.html').read_text('utf8').replace('__TOKEN__',TOKEN).replace('__ROOT_ID__',ROOT_ID)
@@ -458,6 +570,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 suffix = { '/api/pdf': '.pdf', '/api/photo': '.photo' }.get(route, pathlib.Path(name).suffix.lower())
                 path, digest = store_upload(self.rfile, length, suffix, require_pdf=route=='/api/pdf')
                 if route == '/api/pdf':
+                    if query.get('progressive') == ['1']:
+                        return self.send_json(job(lambda:pdf_pages().open(path, digest, name)))
                     return self.send_json(job(lambda:render_pdf_upload(path, digest, name)))
                 if route == '/api/rgb':
                     return self.send_json(job(lambda:render_rgb_upload(path, digest, name)))
@@ -471,15 +585,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_json({'stopping':True})
                 threading.Thread(target=self.server.shutdown,daemon=True).start()
                 return
+            if route=='/api/cancel-inverse':
+                return self.send_json(cancel_inverse(payload))
+            if route=='/api/pdf-priority':
+                return self.send_json(pdf_pages().prioritize(payload['id'], payload['page']))
+            if route=='/api/performance':
+                from performance_check import start_check
+                return self.send_json(start_check(job))
             if route=='/api/color':return self.send_json(color_sample(payload))
             if route=='/api/inverse':
                 from inverse_color import inverse_color
                 document=model_doc()
-                return self.send_json(job(lambda:inverse_color(payload,document)))
+                return self.send_json(inverse_job(inverse_color, payload, document))
             if route=='/api/inverse-gradient':
                 from inverse_gradient import inverse_gradient
                 filename=safe_asset(str(payload['asset']));document=model_doc()
-                return self.send_json(job(lambda:inverse_gradient(filename,payload,document)))
+                return self.send_json(inverse_job(inverse_gradient, payload, document, filename=filename))
             if route=='/api/preview':return self.send_json(job(lambda:preview(payload)))
             if route=='/api/pick':
                 return self.send_json(sample_asset(payload['asset'],[payload['x'],payload['y']]))
