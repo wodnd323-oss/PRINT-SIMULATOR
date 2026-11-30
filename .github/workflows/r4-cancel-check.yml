@@ -1,0 +1,51 @@
+name: Windows inverse supersession comparison
+on:
+  push:
+    branches: [review/r4-cancel]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build pinned R3 and stage the isolated cancellation candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads | Out-Null
+          gh release download v11.2 --pattern HARDYS_PrintSimulator_v11_2_Full_Install.zip --dir downloads
+          if ($LASTEXITCODE) { throw 'Release download failed' }
+          $zip = 'downloads/HARDYS_PrintSimulator_v11_2_Full_Install.zip'
+          if ((Get-FileHash $zip).Hash.ToLowerInvariant() -ne 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b') { throw 'Original hash mismatch' }
+          git worktree add --detach downloads/r3-source f471ccb501ba800ab64c648012e6d17712074d3a
+          if ($LASTEXITCODE) { throw 'R3 checkout failed' }
+          python downloads/r3-source/packaging/build_followup.py --base $zip --out downloads/r3-zip
+          if ($LASTEXITCODE) { throw 'R3 build failed' }
+          $full = (Get-ChildItem downloads/r3-zip/*Full_Install.zip).FullName
+          if ((Get-FileHash $full).Hash.ToLowerInvariant() -ne '16fa339434d7d22e6ccb859e28b56b79d5be2e95ca07ef06aaa2773069992146') { throw 'R3 build hash mismatch' }
+          Expand-Archive $full downloads/baseline
+          Expand-Archive $full downloads/candidate
+          $candidate = (Get-ChildItem downloads/candidate -Directory).FullName
+          Copy-Item source/server.py,source/inverse_color.py,source/inverse_gradient.py $candidate -Force
+      - name: Run real request interleaving and staged publication checks
+        shell: pwsh
+        run: |
+          $baseline = (Get-ChildItem downloads/baseline -Directory).FullName
+          $candidate = (Get-ChildItem downloads/candidate -Directory).FullName
+          & "$candidate/runtime/python/python.exe" verification/v11_2_followup/test_r4_cancel.py --app "$candidate" --baseline "$baseline" --out evidence/r4-cancel.json
+          if ($LASTEXITCODE) { throw 'Supersession checks failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inverse-supersession-windows
+          path: evidence/r4-cancel.json
+          if-no-files-found: error
