@@ -1,7 +1,6 @@
 """Check bundled page rendering against the exact previous product on one input."""
 import argparse
 from collections import deque
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -78,10 +77,15 @@ def exercise(root, app, before):
     def finish():
         while jobs:
             tick()
+    orphan = root/'state/hardys_pdf_stage_orphan'
+    orphan.mkdir()
+    (orphan/'.worker-lock').write_bytes(b'1')
+    (orphan/'page_01_CMYK.tif').write_bytes(b'abandoned private raster')
     mgr = manager()
     started = time.perf_counter()
     record = mgr.open(pdf, sha, pdf.name)
     identifier = record['id']
+    assert not orphan.exists()
     assert len(record['pages']) == 6 and all(not p for p in record['pages'])
     assert not record['progressive']['complete'] and len(mgr.records()) == 1
     tick()
@@ -108,6 +112,8 @@ def exercise(root, app, before):
     equal_pages(old, out, 6)
     assert proof_pdf.digest(pdf) == sha and not list((root/'state').iterdir())
     assert not (out/'partial_record.json').exists() and (out/'record.json').is_file()
+    assert manager().status(identifier) == rec
+    assert manager().prioritize(identifier, 2) == rec
 
     with patch('proof_pdf.subprocess.run', side_effect=AssertionError('warm cache launched Ghostscript')):
         warm = manager().open(pdf, sha, 'cached.pdf')
@@ -153,7 +159,7 @@ def exercise(root, app, before):
     interrupted.docs[interrupted.key(identifier)].close()
     return dict(pages=6, requested_page=6, equal_decoded_pngs=24, equal_ink_reports=6,
                 icc_equal_except_creation_date=True, exact_preview_metadata_except_revision=True,
-                shared_upload_job=True, verified_warm_cache=True, damaged_group_recovered=True,
+                orphaned_scratch_reclaimed=True, completed_status_recovered_from_disk=True, shared_upload_job=True, verified_warm_cache=True, damaged_group_recovered=True,
                 interrupted_and_failed_work_recovered=True, stale_revision_ignored=True,
                 sample='six 331–336 by 211–216 pt mixed-RGB/CMYK/gray pages at 120 dpi',
                 r3_full_seconds=baseline, r4_first_source_seconds=first_source,
