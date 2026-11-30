@@ -22,7 +22,9 @@ function harness(){
     addEventListener(name,fn){(this.listeners[name]??=[]).push(fn);}
     async emit(name,event={}){event.currentTarget??=this;event.target??=this;event.preventDefault??=()=>{};if(this['on'+name])await this['on'+name](event);for(const fn of this.listeners[name]||[])await fn(event);}
     showModal(){this.open=true;} close(){this.open=false;for(const fn of this.listeners.close||[])fn({target:this});}
-    setAttribute(k,v){this[k]=v;} getBoundingClientRect(){return this.rect;}
+    setAttribute(k,v){this[k]=v;} getAttribute(k){return this[k]??null;}
+    hasAttribute(k){return this[k]!=null;} removeAttribute(k){delete this[k];}
+    getBoundingClientRect(){return this.rect;}
     querySelector(sel){return sel==='img'?this.children.find(x=>x instanceof Element):this.options.find(x=>x.dataset.custom);}
     closest(){return this.textField?this:null;} select(){} scrollIntoView(){} setPointerCapture(){}
     getContext(){return new Proxy({}, {get:()=>()=>{}});} click(){return this.onclick?.();}
@@ -182,6 +184,63 @@ async function main(){
     assert.equal(previews().length,1);previews()[0].resolve({job:'initial'});await tick();h.jobs.find(j=>j.job==='initial').resolve(h.preview('initial',0));await tick();
     assert.equal(previews().length,2);assert.equal(previews()[1].payload.strength,0.19);previews()[1].resolve({job:'latest'});await tick();h.jobs.find(j=>j.job==='latest').resolve(h.preview('latest',0.19));await Promise.all(pending);
     record('20 rapid preview strengths compute only first and last',previews().length===2&&h.state.preview.statistics.strength===0.19&&!h.state.busy);
+  }
+  {
+    const h=harness();
+    const old=h.ctx.runInverse();
+    h.$('inverseHex').value='#D2DCE6';
+    const latest=h.ctx.runInverse();
+    const first=h.requests.find(row=>row.route==='/api/inverse');
+    assert.equal(first.payload._cancellable,true);
+    assert(!h.requests.some(row=>row.route==='/api/cancel-inverse'));
+    first.resolve({job:'first',cancel_key:'first-key'});await tick();
+    const cancels=h.requests.filter(row=>row.route==='/api/cancel-inverse');
+    assert.deepEqual(cancels.map(row=>row.payload),[{job:'first',cancel_key:'first-key'}]);
+    cancels[0].resolve({accepted:true});h.jobs.find(row=>row.job==='first').resolve(null);
+    await old;await tick();
+    const second=h.requests.filter(row=>row.route==='/api/inverse').at(-1);
+    second.resolve({job:'final',cancel_key:'final-key'});await tick();
+    h.jobs.find(row=>row.job==='final').resolve(inverseResult([210,220,230]));await latest;
+    record('Late submission receipt cancels only obsolete single-color job',h.requests.filter(row=>row.route==='/api/cancel-inverse').length===1&&h.$('inverseTargetValue').textContent==='#D2DCE6');
+  }
+  {
+    const h=harness();h.g.asset='assets/target.png';h.g.image={naturalWidth:200,naturalHeight:100};
+    h.$('targetImageTool').value='auto';
+    const running=h.ctx.runGradient(),submission=h.requests.at(-1);
+    assert.equal(submission.route,'/api/inverse-gradient');assert.equal(submission.payload._cancellable,true);
+    submission.resolve({job:'gradient',cancel_key:'gradient-key'});await tick();
+    assert(!h.$('inverseTac').disabled&&!h.$('targetImageTool').disabled);
+    h.$('inverseTac').value='212.55';await h.$('inverseTac').emit('change');
+    const cancellation=h.requests.filter(row=>row.route==='/api/cancel-inverse');
+    assert.deepEqual(cancellation.map(row=>row.payload),[{job:'gradient',cancel_key:'gradient-key'}]);
+    cancellation[0].resolve({accepted:true});h.jobs.find(row=>row.job==='gradient').resolve(gradientResult());await running;
+    record('Changing TAC cancels an active gradient and drops its late result',!h.g.running&&!h.g.result&&h.$('gradientResult').hidden);
+  }
+  {
+    const h=harness(),timers=[];
+    h.ctx.setTimeout=fn=>{timers.push(fn);};
+    const pdf={id:'pdf',kind:'pdf',name:'three-page.pdf',pages:[{}, {}, {}],progressive:{complete:false,ready_pages:0,active_page:1,error:null}};
+    h.state.catalog.cases.push(pdf);await h.ctx.selectCase(pdf.id);
+    assert(h.$('beforeImage').hidden&&h.$('afterImage').hidden&&h.$('savePng').disabled);
+    const turn=async()=>{assert(timers.length);timers.shift()();await tick();return h.requests.filter(row=>row.route.startsWith('/api/pdf-status?')).at(-1);};
+    const firstStatus=await turn();
+    await h.ctx.changePage(2);
+    assert.deepEqual(h.requests.at(-1).payload,{id:'pdf',page:3});h.requests.at(-1).resolve({});
+    h.$('viewSelect').value='paper';h.ctx.paintView();h.setAutoPreview(false);
+    const ready=clone(pdf);ready.progressive.ready_pages=1;ready.pages[2]={source:'page3.png',relative:'page3-proof.png',TAC300:'page3-ink.png'};
+    firstStatus.resolve(ready);await tick();
+    assert.equal(h.state.page,2);assert.equal(h.$('beforeImage').src,'/page3.png');assert.equal(h.$('afterImage').src,'/page3-proof.png');assert.equal(h.state.preview,null);
+    await h.$('savePng').onclick();assert.equal(h.downloads.length,1);assert.equal(h.fetches.at(-1),'/page3-proof.png');
+    h.$('viewSelect').value='matched';h.ctx.paintView();
+    record('Progressive PDF exports only selected ready output while the photo job is pending',h.$('savePng').disabled&&h.$('afterImage').hidden&&h.$('pdfProgress').textContent.includes('1 / 3'));
+    const statusRequest=await turn();
+    const switchCase=h.ctx.selectCase('B');
+    statusRequest.resolve({...ready,progressive:{...ready.progressive,error:'failed page'}});await tick();
+    const preview=h.requests.find(row=>row.route==='/api/preview'&&row.payload.asset==='page3.png');
+    preview.resolve({job:'old-page'});await tick();h.jobs.find(row=>row.job==='old-page').resolve(h.preview('page3.png'));await tick();
+    const latest=h.requests.find(row=>row.route==='/api/preview'&&row.payload.asset==='assets/B_source.png');
+    latest.resolve({job:'B-page'});await tick();h.jobs.find(row=>row.job==='B-page').resolve(h.preview('assets/B_source.png'));await switchCase;
+    record('A late PDF status response cannot change the selected case or output',h.state.current.id==='B'&&h.$('pdfProgress').hidden&&h.state.displayOutput.path.includes('B_source'));
   }
   report.completed=true;
 }
