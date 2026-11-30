@@ -1,6 +1,7 @@
 """Check bundled page rendering against the exact previous product on one input."""
 import argparse
 from collections import deque
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -49,7 +50,7 @@ def equal_pages(before, after, count):
     assert left == right, {key for key in left if left.get(key) != right.get(key)}
 
 
-def exercise(root, app, before):
+def exercise(root, before, cleanup):
     import pdf_pages
     import proof_pdf
     from startup_state import atomic_json
@@ -70,7 +71,13 @@ def exercise(root, app, before):
     baseline = float(run.stdout.strip().splitlines()[-1])
     jobs = deque()
     def manager():
-        return pdf_pages.ProgressivePDF(lambda:root, jobs.append, lambda reader:{'pages':len(reader.pages)}, atomic_json)
+        managed = pdf_pages.ProgressivePDF(lambda:root, jobs.append, lambda reader:{'pages':len(reader.pages)}, atomic_json)
+        def close_live_jobs():
+            for doc in managed.docs.values():
+                if doc.plan is not None:
+                    doc.close()
+        cleanup.callback(close_live_jobs)
+        return managed
     def tick():
         assert jobs
         jobs.popleft()()
@@ -181,8 +188,6 @@ def exercise(root, app, before):
                         source_xy=[12,12], target_xy=[12,12], source_rgb=rgb, target_rgb=rgb)
                    for src in original_sources]
         server.validate_sample_provenance({'anchors': samples})
-    # The simulated dead worker never ran again; release its private scratch files.
-    interrupted.docs[interrupted.key(identifier)].close()
     return dict(pages=6, requested_page=6, equal_decoded_pngs=24, equal_ink_reports=6,
                 icc_equal_except_creation_date=True, exact_preview_metadata_except_revision=True,
                 legacy_and_progressive_catalogue_and_anchor_sources_verified=True,
@@ -201,7 +206,7 @@ if __name__ == '__main__':
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
     sys.path.insert(0, str(args.app.resolve()))
-    with tempfile.TemporaryDirectory(prefix='hardys-pdf-check-') as directory:
-        evidence = exercise(Path(directory), args.app.resolve(), args.before.resolve())
+    with tempfile.TemporaryDirectory(prefix='hardys-pdf-check-') as directory, ExitStack() as cleanup:
+        evidence = exercise(Path(directory).resolve(), args.before.resolve(), cleanup)
     write_json(args.out, evidence)
     print(json.dumps(evidence, ensure_ascii=True))
