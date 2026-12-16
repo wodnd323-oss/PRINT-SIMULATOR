@@ -86,7 +86,7 @@ function paintTargetImage(){
   ctx.lineWidth=2;ctx.strokeStyle='#ffe04c';ctx.fillStyle='#ffe04c';
   const rect=gradientState.drag||gradientState.rect;
   if(rect){ctx.fillStyle='#167dc633';ctx.fillRect(rect[0]*scaleX,rect[1]*scaleY,(rect[2]-rect[0])*scaleX,(rect[3]-rect[1])*scaleY);ctx.strokeRect(rect[0]*scaleX,rect[1]*scaleY,(rect[2]-rect[0])*scaleX,(rect[3]-rect[1])*scaleY);}
-  if(gradientState.line.length){ctx.fillStyle='#ffe04c';ctx.font='bold 14px sans-serif';ctx.beginPath();gradientState.line.forEach((p,i)=>{if(i)ctx.lineTo(p[0]*scaleX,p[1]*scaleY);else ctx.moveTo(p[0]*scaleX,p[1]*scaleY);});ctx.stroke();gradientState.line.forEach((p,i)=>{ctx.beginPath();ctx.arc(p[0]*scaleX,p[1]*scaleY,5,0,Math.PI*2);ctx.fill();ctx.fillText(String(i+1),p[0]*scaleX+8,p[1]*scaleY+16);});}
+  if(gradientState.line.length){ctx.fillStyle='#ffe04c';ctx.font='bold 14px sans-serif';const centers=gradientState.line.map(([x,y])=>[x+.5,y+.5]);ctx.beginPath();centers.forEach((p,i)=>{if(i)ctx.lineTo(p[0]*scaleX,p[1]*scaleY);else ctx.moveTo(p[0]*scaleX,p[1]*scaleY);});ctx.stroke();centers.forEach((p,i)=>{ctx.beginPath();ctx.arc(p[0]*scaleX,p[1]*scaleY,5,0,Math.PI*2);ctx.fill();ctx.fillText(String(i+1),p[0]*scaleX+8,p[1]*scaleY+16);});}
 }
 async function uploadTargetImage(file){
   if(!file)return;
@@ -153,7 +153,7 @@ function bindGradient(){
   const canvas=$('targetImageCanvas');canvas.onpointerdown=async e=>{
     if(!gradientState.image||gradientState.uploading)return;const p=gradientPosition(e),tool=$('targetImageTool').value;
     if(tool==='rect'){gradientResetResult();gradientState.drag=[...p,...p];canvas.setPointerCapture(e.pointerId);}
-    if(tool==='line'){if(gradientState.line.length===2)gradientState.line=[];gradientState.line.push(p);gradientResetResult();paintTargetImage();gradientMessage(gradientState.line.length===1?'2번 위치를 클릭하세요.':'두 위치가 선택됐습니다. 그라데이션 색상 계산을 누르세요.');}
+    if(tool==='line'){if(gradientState.line.length===2)gradientState.line=[];gradientState.line.push(p.map(Math.floor));gradientResetResult();paintTargetImage();gradientMessage(gradientState.line.length===1?'2번 위치를 클릭하세요.':'두 위치가 선택됐습니다. 그라데이션 색상 계산을 누르세요.');}
     if(tool==='color'){
       if(gradientState.running)gradientResetResult();
       resetInverseResult();

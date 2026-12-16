@@ -88,18 +88,26 @@ def _analyze(filename,payload):
         p=np.asarray(line,dtype=float)
         if p.shape!=(2,2) or not np.isfinite(p).all() or np.linalg.norm(p[1]-p[0])<4:raise ValueError('그라데이션의 서로 떨어진 두 위치를 선택해 주세요.')
         if (p[:,0]<0).any() or (p[:,0]>w-1).any() or (p[:,1]<0).any() or (p[:,1]>h-1).any():raise ValueError('선택 위치가 이미지 밖에 있습니다.')
-        colors=[]
-        for t in np.linspace(0,1,33):
-            x,y=np.rint(p[0]*(1-t)+p[1]*t).astype(int)
-            patch=np.asarray(im.crop((max(0,x-2),max(0,y-2),min(w,x+3),min(h,y+3)))).reshape(-1,3)
-            colors.append(np.median(patch,axis=0))
-        target=np.rint(colors).astype(int);axis=np.array([1.,0.])
+        # A clipped 5x5 median shifts endpoints and can erase a narrow stroke
+        # completely. Sample only the selected line, with a bounded number of
+        # pixel reads. Interpolate short lines instead of repeating each pixel
+        # several times. Canonical order also keeps fractional picks reversible.
+        reverse=tuple(p[0])>tuple(p[1])
+        start,end=p[::-1] if reverse else p
+        steps=min(32, int(math.ceil(np.max(np.abs(end-start)))))
+        t=np.linspace(0,1,steps+1)[:,None]
+        coords=np.rint((1-t)*start+t*end).astype(int)
+        colors=np.array([im.getpixel((int(x),int(y))) for x,y in coords])
+        if steps<32:
+            colors=np.rint(_curve(colors,np.linspace(0,1,33))).astype(int)
+        target=colors[::-1] if reverse else colors
+        axis=np.array([1.,0.])
         stripe=np.rint(_curve(target,np.linspace(0,1,700))).astype(np.uint8)
         preview=Image.fromarray(np.tile(stripe[None,:,:],(180,1,1)))
         info={'selection':'line','start_label':'선택한 1번 위치','end_label':'선택한 2번 위치','direction':'선택한 1번 → 2번 위치','style':'선택한 두 위치의 방향','css_angle':None,'source_points':p.tolist(),'spatial_residual_delta_e76':0}
         dx,dy=p[1]-p[0]
         info.update(geometry)
-        info.update({'source_points_normalized':(p/np.array([max(w-1,1),max(h-1,1)])).tolist(),'source_points_normalization':'x/(width-1), y/(height-1); a singleton axis uses denominator 1','source_line_css_angle':round(math.degrees(math.atan2(dx,-dy))%360,4),'source_line_angle_scope':'Direction of selected source points only; not an inferred whole-area gradient angle','preview_css_angle':90.0,'line_sample_count':33,'line_sampling':'rounded pixel center; median of clipped 5x5 neighborhood'})
+        info.update({'source_points_normalized':(p/np.array([max(w-1,1),max(h-1,1)])).tolist(),'source_points_normalization':'x/(width-1), y/(height-1); a singleton axis uses denominator 1','source_line_css_angle':round(math.degrees(math.atan2(dx,-dy))%360,4),'source_line_angle_scope':'Direction of selected source points only; not an inferred whole-area gradient angle','preview_css_angle':90.0,'line_sample_count':33,'line_sampling':'selected pixel centers only; short segments interpolated in encoded sRGB','line_source_samples':steps+1})
         return target,axis,preview,info
     bounds=[0,0,w,h]
     if rect is not None:

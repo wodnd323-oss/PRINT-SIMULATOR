@@ -558,7 +558,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with p.open('rb') as stream:
                 self.send_headers(os.fstat(stream.fileno()).st_size, mimetypes.guess_type(str(p))[0] or 'application/octet-stream')
                 shutil.copyfileobj(stream, self.wfile, 256 * 1024)
-        except (BrokenPipeError,ConnectionResetError):pass
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
         except Exception as e:self.send_json({'error':str(e)},400)
     def do_POST(self):
         if not self.valid_host():return self.send_json({'error':'로컬 주소로 접속해 주세요.'},403)
@@ -618,7 +618,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     stamp=datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f');write_json(BASE/'state/history'/(stamp+'.json'),model_doc());write_json(MODEL_PATH,doc)
                 return self.send_json({'saved':True,'calibration':doc})
             self.send_json({'error':'알 수 없는 요청입니다.'},404)
-        except (BrokenPipeError,ConnectionResetError):pass
+        except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
         except Exception as e:self.send_json({'error':str(e)},400)
 
 def main():

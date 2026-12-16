@@ -22,6 +22,19 @@ from PIL import Image
 
 
 class BackendReview(unittest.TestCase):
+    def test_browser_disconnect_does_not_attempt_a_second_response(self):
+        for route, operation in (('/health','do_GET'),('/no-such-route','do_POST')):
+            with self.subTest(route=route):
+                handler=object.__new__(server.Handler)
+                handler.path=route
+                handler.headers={'X-Hardys-Token':server.TOKEN,'Content-Length':'0'}
+                handler.rfile=io.BytesIO()
+                with patch.object(handler,'valid_host',return_value=True), patch.object(
+                    handler,'send_json',side_effect=ConnectionAbortedError(10053,'browser disconnected')
+                ) as response:
+                    getattr(handler,operation)()
+                    response.assert_called_once()
+
     def test_manual_anchors_validate_both_roles_and_decode_each_image_once(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(server, 'BASE', Path(temp).resolve()):
             base = Path(temp).resolve()

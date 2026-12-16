@@ -45,6 +45,46 @@ def test_gray_alpha(fixtures, out):
     return tests
 
 
+def test_packed_gray_transparency(fixtures, out):
+    """Wire keys must be expanded just like the decoded grayscale samples."""
+    import numpy as np
+    from PIL import Image
+    from proof_rgb_image import read_image_srgb, proof_image
+
+    with Image.open(fixtures / "gray16_icc_linear.png") as image:
+        gray_icc = image.info["icc_profile"]
+    tags = {"plain": b"", "gamma": chunk(b"gAMA", struct.pack(">I", 100000)),
+            "icc": chunk(b"iCCP", b"gray\0\0" + zlib.compress(gray_icc))}
+    count = 0
+    for depth in (2, 4, 8):
+        levels = 1 << depth
+        per_byte = 8 // depth
+        packed = bytes(sum((i + j) << (8 - depth * (1 + j)) for j in range(per_byte))
+                       for i in range(0, levels, per_byte))
+        header = b"\x89PNG\r\n\x1a\n" + chunk(
+            b"IHDR", struct.pack(">IIBBBBB", levels, 1, depth, 0, 0, 0, 0))
+        data = chunk(b"IDAT", zlib.compress(b"\0" + packed)) + chunk(b"IEND", b"")
+        for name, color in tags.items():
+            file = out / f"trns_{depth}_{name}.png"
+            file.write_bytes(header + color + data)
+            reference, _ = read_image_srgb(file)
+            for key in (0, 1, levels // 2, levels - 1):
+                file.write_bytes(header + color + chunk(b"tRNS", struct.pack(">H", key)) + data)
+                source = file.read_bytes()
+                rgb, info = read_image_srgb(file)
+                expected = np.array(reference)
+                expected[0, key] = 255
+                assert np.array_equal(np.asarray(rgb), expected), (depth, name, key)
+                assert info["alpha_composite"], (depth, name, key, info)
+                if depth == 4 and name == "icc" and key == 1:
+                    target = proof_image(file, out / "trns_proof")
+                    with Image.open(target / "RGB_reference.png") as ref:
+                        assert np.array_equal(np.asarray(ref), expected)
+                assert file.read_bytes() == source
+                count += 1
+    return {"matched": count, "proof_reference": True}
+
+
 def test_pdf_default(fixtures, out):
     from pypdf import PdfReader, PdfWriter
     from pypdf.generic import NameObject, DecodedStreamObject, NumberObject
@@ -147,6 +187,7 @@ def main():
     checks = {"gray_alpha16": gray, "default_device_icc": pdf}
     if not args.expect_old:
         checks["memory_bounded_strips"] = test_strips(args.out)
+        checks["packed_gray_transparency"] = test_packed_gray_transparency(args.fixtures, args.out)
     (args.out / "proof_review.json").write_text(json.dumps(checks, ensure_ascii=False, indent=2), encoding="utf8")
     print(json.dumps(checks, ensure_ascii=False))
     assert all(case["discovered"] == 1 and not case["warnings"] for case in pdf.values())

@@ -12,3 +12,6 @@
 .color-mode-field{max-width:520px}
 .inverse-recheck{margin-top:-8px}
 @media(max-width:640px){.gradient-stops[data-stop-count="3"]{grid-template-columns:1fr}.gradient-compare-toolbar label{width:100%}#gradientCompareDialog .gradient-compare-toolbar{gap:6px;margin:8px 0}#gradientCompareDialog .gradient-compare-toolbar select{font-size:11px}.gradient-compare-heading h2{font-size:17px}.gradient-selection-row label{width:100%}.gradient-selection-row select{flex:1;min-width:0}}
+
+/* Keep pending page/preview images hidden despite the base display: block rule. */
+.compare-area .stage img[hidden]{display:none}

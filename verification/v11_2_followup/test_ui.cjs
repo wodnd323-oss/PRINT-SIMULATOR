@@ -269,6 +269,45 @@ async function main(){
     submission.reject(Error('invalid PDF'));assert.equal(await upload,false);
     record('Opening a new file immediately invalidates old picks and holds export until preparation ends',h.state.sourcePick===null&&!h.$('savePng').disabled&&h.state.current.id==='A');
   }
+  // Reading the JSON file is asynchronous; only the newest user action may save it.
+  {
+    const h=harness(),slow=deferred();h.ctx.paintAnchors();
+    const load=(reader)=>h.$('loadModel').onchange({target:{files:[{text:reader}]}});
+    const old=load(()=>slow.promise),last=load(async()=>JSON.stringify({...h.state.calibration,name:'B'}));await tick();
+    const saves=()=>h.requests.filter(r=>r.route==='/api/calibration');
+    assert.equal(saves().length,1);assert.equal(saves()[0].payload.name,'B');
+    saves()[0].resolve({calibration:clone(saves()[0].payload)});await last;
+    slow.resolve(JSON.stringify({...h.state.calibration,name:'A'}));await tick();
+    record('Late calibration file cannot overwrite a newer file',saves().length===1&&h.state.calibration.name==='B');await old;
+    const invalid=deferred(),stale=load(()=>invalid.promise),reset=h.$('resetModel').onclick();await tick();
+    h.requests.filter(r=>r.route==='/api/reset').at(-1).resolve({calibration:clone(h.state.calibration)});await reset;
+    invalid.resolve('bad json');await stale;
+    record('Stale calibration read cannot replace reset status with an error',h.$('error').hidden);
+  }
+  {
+    const h=harness();h.ctx.paintAnchors();await h.ctx.selectCase('A');
+    const save=h.ctx.saveCalibration();await tick();
+    const req=h.requests.filter(r=>r.route==='/api/calibration').at(-1);
+    await h.$('savePng').onclick();
+    record('Pending calibration blocks stale matched export',h.downloads.length===0&&h.$('savePng').disabled&&h.$('afterImage').hidden);
+    h.$('viewSelect').value='paper';h.ctx.paintView();await h.$('savePng').onclick();
+    record('An independent ICC proof remains exportable during calibration',h.downloads.length===1&&h.fetches.at(-1)==='/assets/A_proof.png');
+    h.$('viewSelect').value='range';h.ctx.paintView();await h.ctx.selectCase('B');
+    record('A page change during calibration cannot show the old range',h.$('savePng').disabled&&h.$('afterImage').hidden);
+    req.reject(new Error('Rejected calibration'));assert.equal(await save,false);
+    record('Rejected calibration restores the current page and leaves a visible error',!h.$('savePng').disabled&&h.$('error').textContent==='Rejected calibration'&&h.state.current.id==='B');
+  }
+
+  {
+    const h=harness(),canvas=h.$('targetImageCanvas'),dots=[];
+    h.g.image={naturalWidth:400,naturalHeight:200};h.g.asset='line.png';
+    h.$('targetImageTool').value='line';
+    canvas.getContext=()=>new Proxy({arc:(x,y)=>dots.push([x,y])},{get:(obj,k)=>obj[k]||(()=>{})});
+    await canvas.onpointerdown({clientX:2.75,clientY:2.85});
+    await canvas.onpointerdown({clientX:99.85,clientY:2.85});
+    record('Manual line samples containing source pixels, not nearest cell boundaries',JSON.stringify(h.g.line)==='[[5,5],[199,5]]');
+    record('Manual line markers align with source pixel centers',JSON.stringify(dots.slice(-2))==='[[5.5,5.5],[199.5,5.5]]');
+  }
   report.completed=true;
 }
 main().catch(e=>{report.completed=false;report.failure=e.stack;process.exitCode=1;}).finally(()=>{fs.writeFileSync(path.join(OUT,'ui_state_results.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));});

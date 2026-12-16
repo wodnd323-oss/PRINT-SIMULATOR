@@ -1,4 +1,4 @@
-"""Build and check the R4 full install and V11.2 overlay from a pinned original."""
+"""Build and check the R5 full install and V11.2 overlay from a pinned original."""
 import argparse
 import hashlib
 import json
@@ -9,9 +9,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BASE_COMMIT = '23074d119fbc48cfbf8b63579634d77642fad5fa'
 BASE_SHA = 'b0f3fecb39a029c7b3da129a2f3bdec4b9b0cf26a2d98a3556b0e15a802b307b'
-VERSION = '11.2-followup-20261130-r4'
-PREFIX = 'HARDYS_PrintSimulator_v11_2_Followup_R4/'
-STEM = 'HARDYS_PrintSimulator_v11_2_Followup_20261130_R4'
+VERSION = '11.2-followup-20261217-r5'
+PREFIX = 'HARDYS_PrintSimulator_v11_2_Followup_R5/'
+STEM = 'HARDYS_PrintSimulator_v11_2_Followup_20261217_R5'
 PROTECTED = {'state', 'uploads', 'exports', 'renders', 'runtime'}
 
 def digest(data):
@@ -34,7 +34,7 @@ def read_zip(path, prefix):
 def write_zip(path, files, prefix):
     with zipfile.ZipFile(path, 'w') as archive:
         for name, data in sorted(files.items()):
-            entry = zipfile.ZipInfo(prefix + name, date_time=(2026, 11, 30, 0, 0, 0))
+            entry = zipfile.ZipInfo(prefix + name, date_time=(2026, 12, 17, 0, 0, 0))
             archive.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
 
 def source_changes():
@@ -64,8 +64,8 @@ def main():
     product = {**original, **source_changes()}
     source_commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     manifest = json.loads(product['RELEASE_MANIFEST.json'])
-    manifest.update(revision=VERSION, date='2026-11-30', origin_zip_sha256=BASE_SHA,
-                    source_commit=source_commit, origin='V11.2 with R4 follow-up fixes')
+    manifest.update(revision=VERSION, date='2026-12-17', origin_zip_sha256=BASE_SHA,
+                    source_commit=source_commit, origin='V11.2 with R5 follow-up fixes')
     manifest['files'] = [{'path': name, 'bytes': len(data), 'sha256': digest(data)}
                          for name, data in sorted(product.items()) if name != 'RELEASE_MANIFEST.json']
     product['RELEASE_MANIFEST.json'] = (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode()

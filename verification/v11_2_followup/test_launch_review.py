@@ -47,7 +47,7 @@ for script in sorted((app / 'web').glob('*.js')):
 base = launch()
 try:
     identity = json.loads(read(base + '/health'))
-    assert identity['revision'] == REVISION == '11.2-followup-20261130-r4'
+    assert identity['revision'] == REVISION == '11.2-followup-20261217-r5'
     assert launch() == base and json.loads(read(base + '/health')) == identity
     assets = Assets()
     assets.feed(read(base + '/').decode('utf8'))

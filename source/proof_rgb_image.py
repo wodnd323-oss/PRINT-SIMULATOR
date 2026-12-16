@@ -28,6 +28,10 @@ def _png_header(filename):
             if kind==b'IHDR':
                 data=stream.read(length)
                 if len(data)==13:result.update(bit_depth=data[8],color_type=data[9])
+            elif (kind==b'tRNS' and length==2 and result.get('color_type')==0
+                  and result.get('bit_depth') in (2,4)):
+                sample=stream.read(2)
+                if len(sample)==2:result['gray_transparent_sample']=int.from_bytes(sample,'big')
             elif kind==b'cICP':
                 result['cicp']=stream.read(length) if length<=16 else b'invalid'
                 if length>16:stream.seek(length,1)
@@ -247,6 +251,18 @@ def load_source(filename):
         if (im.mode.startswith('I;16') or im.mode=='I') and 'transparency' in metadata:
             # PNG3 11.3.1: test the full native sample before reducing depth.
             alpha=Image.fromarray(np.where(np.asarray(im)==metadata['transparency'],0,255).astype(np.uint8))
+        elif im.mode=='L' and 'gray_transparent_sample' in header:
+            # Pillow expands 2/4-bit gray samples to L, but its transparency
+            # metadata can remain in the original sample units. Compare the
+            # wire key at the same scale *before* any ICC/gamma conversion.
+            max_sample=(1 << header['bit_depth'])-1
+            key=header['gray_transparent_sample']
+            if key<=max_sample:
+                lut=[255]*256
+                lut[key*255//max_sample]=0
+                alpha=im.point(lut)
+            else:
+                warnings.append('PNG 회색 투명값이 비트 깊이 범위를 벗어나 무시했습니다.')
         elif im.mode in ('RGBA','LA'):
             alpha=im.getchannel('A')
         elif im.mode=='PA' or 'transparency' in im.info:

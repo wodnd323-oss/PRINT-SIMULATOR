@@ -33,7 +33,7 @@ def main():
         assert hashlib.file_digest(stream, 'sha256').hexdigest() == BASE_HASHES[args.revision], 'Incorrect baseline'
     previous = files(args.base, f'HARDYS_PrintSimulator_v11_2_Followup_{args.revision}/')
     patch = files(args.patch, 'UPDATE_FILES/')
-    full = files(args.full, 'HARDYS_PrintSimulator_v11_2_Followup_R4/')
+    full = files(args.full, 'HARDYS_PrintSimulator_v11_2_Followup_R5/')
     protected = {'uploads', 'exports', 'renders', 'state', 'runtime'}
     assert all(name.split('/')[0] not in protected for name in patch)
     assert {**previous, **patch} == full, 'Updated product does not match the complete R4 product'

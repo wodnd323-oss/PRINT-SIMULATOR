@@ -1,6 +1,6 @@
 'use strict';
 const $=id=>document.getElementById(id);
-const state={catalog:null,calibration:null,current:null,page:0,preview:null,photo:null,photoName:'7번 파란 케이스',sourcePick:null,targetPick:null,busy:false,busyOperations:0,selectionSequence:0,openingSelection:null,photoSequence:0,replacingPhoto:false,pendingCalibration:0,sequence:0,inverseSequence:0,colorSequence:0,colorKind:'rgb',pickSequence:{source:0,target:0},calibrationSequence:0,calibrationQueue:Promise.resolve(),confirmedCalibration:null};
+const state={catalog:null,calibration:null,current:null,page:0,preview:null,photo:null,photoName:'7번 파란 케이스',sourcePick:null,targetPick:null,busy:false,busyOperations:0,selectionSequence:0,openingSelection:null,photoSequence:0,replacingPhoto:false,pendingCalibration:0,sequence:0,inverseSequence:0,colorSequence:0,colorKind:'rgb',pickSequence:{source:0,target:0},calibrationSequence:0,calibrationReadSequence:0,changingCalibration:false,calibrationQueue:Promise.resolve(),confirmedCalibration:null};
 const assetURL=p=>'/'+p.split('/').map(encodeURIComponent).join('/');
 const safeText=value=>String(value??'');
 function status(text,busy=false){$('status').textContent=text;$('status').classList.toggle('busy',busy);}
@@ -128,6 +128,9 @@ async function refreshPreview(){
   if(!state.current)return;
   const sequence=++state.sequence;
   state.preview=null;paintView();
+  // Never expose the previous model's photo output while a new one is pending.
+  // ICC proof and ink views are independent and can still be displayed/saved.
+  if(state.changingCalibration){status('보정 기준 저장 중…',true);return;}
   const source=currentPage()?.source;
   if(!source){status(state.current.progressive?.error?'PDF 처리 확인 필요':'PDF 원본 페이지 대기 중');return;}
   const finish=beginBusy('사진 차이 반영 중…');error('');
@@ -253,19 +256,26 @@ function paintAnchors(){
 }
 async function saveCalibration(document=state.calibration,route='/api/calibration'){
   const sequence=++state.calibrationSequence;
+  state.calibrationReadSequence++; // Ordinary edits and reset supersede slower file reads.
   const snapshot=JSON.parse(JSON.stringify(document));
-  state.pendingCalibration++;invalidatePredictions();error('');
+  state.pendingCalibration++;state.changingCalibration=true;invalidatePredictions();error('');
+  ++state.sequence;state.preview=null;paintView();
+  status('보정 기준 저장 중…',true);
   // One writer: server persistence follows user order, including slow responses.
   const save=state.calibrationQueue.then(async()=>{
     try{
       const result=await request(route,{payload:snapshot});
       state.confirmedCalibration=JSON.parse(JSON.stringify(result.calibration));
-      if(sequence===state.calibrationSequence){state.calibration=result.calibration;paintAnchors();await refreshPreview();}
+      if(sequence===state.calibrationSequence){
+        state.changingCalibration=false;state.calibration=result.calibration;
+        paintAnchors();await refreshPreview();
+      }
       return true;
     }catch(e){
       if(sequence===state.calibrationSequence){
         state.calibration=JSON.parse(JSON.stringify(state.confirmedCalibration));
-        paintAnchors();error(e.message);
+        state.changingCalibration=false;paintAnchors();await refreshPreview();
+        if(sequence===state.calibrationSequence)error(e.message);
       }
       return false;
     }finally{state.pendingCalibration--;}
@@ -447,7 +457,17 @@ function bind(){
   $('savePng').onclick=async()=>{if(!canExport())return;const selected=state.displayOutput,selection=state.selectionSequence;try{const response=await fetch(assetURL(selected.path));if(!response.ok)throw Error('결과 PNG를 읽지 못했습니다. 다시 계산해 주세요.');const blob=await response.blob();if(selection!==state.selectionSequence||!canExport()||selected.path!==state.displayOutput.path||selected.name!==state.displayOutput.name)return;await saveBlob(blob,selected.name,'image/png');}catch(e){error(e.message);}};
   $('openPng').onclick=()=>{if(canExport())window.open(assetURL(state.displayOutput.path),'_blank','noopener');};
   $('saveModel').onclick=async()=>{try{if(state.pendingCalibration)await state.calibrationQueue;await saveBlob(new Blob([JSON.stringify(state.calibration,null,2)],{type:'application/json'}),'HARDYS_photo_calibration.json','application/json');}catch(e){error(e.message);}};
-  $('loadModel').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const doc=JSON.parse(await f.text());if(!Array.isArray(doc.anchors))throw Error('올바른 보정 기준 JSON이 아닙니다.');await saveCalibration(doc);}catch(e){error(e.message);}};
+  $('loadModel').onchange=async e=>{
+    const f=e.target.files[0];e.target.value='';if(!f)return;
+    const read=++state.calibrationReadSequence;
+    try{
+      const text=await f.text();
+      if(read!==state.calibrationReadSequence)return;
+      const doc=JSON.parse(text);
+      if(!Array.isArray(doc?.anchors))throw Error('올바른 보정 기준 JSON이 아닙니다.');
+      await saveCalibration(doc);
+    }catch(e){if(read===state.calibrationReadSequence)error(e.message);}
+  };
   $('resetModel').onclick=async()=>{try{await saveCalibration({},'/api/reset');}catch(e){error(e.message);}};
   $('colorDialogBtn').onclick=()=>{$('colorDialog').showModal();checkColor(state.colorKind);};$('closeColor').onclick=()=>$('colorDialog').close();
   $('colorDialog').addEventListener('close',()=>resetColorResult());
