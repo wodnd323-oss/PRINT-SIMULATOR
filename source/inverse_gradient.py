@@ -3,7 +3,7 @@ import filecmp,hashlib,json,math,pathlib,itertools,tempfile
 import numpy as np
 from PIL import Image,ImageCms
 from color_model import rgb_to_lab,save_srgb
-from inverse_color import inverse_color,ink_code_limit
+from inverse_color import inverse_color,ink_code_limit,_inverse_predictor
 from proof_rgb_image import read_image_srgb
 from reference_support import reference_support
 BASE=pathlib.Path(__file__).resolve().parent
@@ -266,10 +266,10 @@ def inverse_gradient(filename,payload,document,*,checkpoint=None,begin_publish=N
     target,axis,target_preview,analysis=_analyze(filename,payload)
     check()
     limit=ink_code_limit(tac)
-    from prediction import Predictor,gamut_flags,image
+    from prediction import gamut_flags,image
     mode=payload.get('model_mode','photo')
     if mode=='icc':strength=0.
-    predictor=Predictor(document,strength,mode)
+    predictor=_inverse_predictor(document,strength,mode)
     model=predictor.model
     def forward(points):
         predicted,baseline,values=predictor.forward(points,'RGB')

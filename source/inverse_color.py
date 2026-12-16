@@ -11,6 +11,32 @@ from reference_support import single_reference_fields
 # as the rendered-pixel audit does, including requests one float below a boundary.
 INK_PERCENT_BY_CODE = tuple(code * 100 / 255 for code in range(4 * 255 + 1))
 
+class _InkMetadata(ImageCms.ImageCmsProfile):
+    """Cache the immutable embedded profile bytes for one inverse search."""
+    def __init__(self, profile):
+        super().__init__(profile.profile)
+        self.filename = profile.filename
+        self._serialized = None
+
+    def tobytes(self):
+        if self._serialized is None:
+            self._serialized = super().tobytes()
+        return self._serialized
+
+
+def _inverse_predictor(document, strength, mode):
+    from prediction import Predictor
+    predictor = Predictor(document, strength, mode)
+    # Pillow serializes the multi-MB output profile on every RGB batch,
+    # even a single pixel. Only replace that new transform's metadata source;
+    # leave its compiled LittleCMS transform, settings and input untouched.
+    # Other Pillow implementations fall back to their normal path.
+    transform = predictor.to_ink
+    if getattr(transform, 'output_profile', None) is predictor.profile:
+        transform.output_profile = _InkMetadata(predictor.profile)
+    return predictor
+
+
 def ink_code_limit(tac):
     return bisect_right(INK_PERCENT_BY_CODE, tac) - 1
 
@@ -94,13 +120,13 @@ def inverse_color(payload,document,*,predictor=None,_gradient_work=None,checkpoi
     if not math.isfinite(tac) or not 100<=tac<=400:raise ValueError('총 잉크량 상한은 100~400%여야 합니다.')
     rgb=np.rint(rgb).astype(int);target_lab=rgb_to_lab(rgb)
     limit=ink_code_limit(tac)
-    from prediction import Predictor,gamut_flags
+    from prediction import gamut_flags
     mode=payload.get('model_mode','photo')
     if mode=='icc':strength=0.
     if checkpoint is not None:
         checkpoint()
     if predictor is None:
-        predictor=Predictor(document,strength,mode)
+        predictor=_inverse_predictor(document,strength,mode)
     elif predictor.mode!=mode or predictor.strength!=strength or predictor.model.document is not document:
         raise ValueError('역산과 정방향 계산의 모드·강도·보정 기준이 일치해야 합니다.')
     to_ink=predictor.to_ink
