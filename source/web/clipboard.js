@@ -12,7 +12,7 @@ function clipboardTextField(node){
   return node instanceof Element&&(node.isContentEditable||Boolean(node.closest('textarea,input:not([type]),input[type=text],input[type=search],input[type=url],input[type=email],input[type=tel],input[type=password],input[type=number]')));
 }
 function clipboardBlocked(target){
-  return !state.catalog||state.busy||(target==='target'&&(gradientState.running||gradientState.uploading||$('calculateInverse').disabled));
+  return !state.catalog||state.busy||(target==='target'&&(gradientState.uploading||$('calculateInverse').disabled));
 }
 function clipboardImageFile(data){
   const isImage=file=>file&&(/^image\//i.test(file.type)||/\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name||''));
@@ -60,11 +60,15 @@ async function clipboardPrepareFile(blob){
 }
 async function pasteClipboardImage(target,getBlob){
   if(clipboardState.busy||clipboardBlocked(target)){clipboardMessage(target,'현재 이미지 처리가 끝난 뒤 다시 붙여넣어 주세요.',true);return;}
+  const selection=target==='target'?gradientState.uploadSequence:state.selectionSequence;
   clipboardState.busy=true;
   ['pasteImageBtn','pasteTargetBtn'].forEach(id=>$(id).disabled=true);
   clipboardMessage(target,'복사한 이미지를 읽고 있습니다…');
   try{
     const file=await clipboardPrepareFile(await getBlob());
+    if(selection!==(target==='target'?gradientState.uploadSequence:state.selectionSequence)){
+      clipboardMessage(target,'나중에 선택한 파일을 유지했습니다.');return;
+    }
     if(clipboardTarget()!==target)throw Error('열려 있는 화면이 바뀌었습니다. 붙여넣을 화면에서 다시 시도해 주세요.');
     if(clipboardBlocked(target))throw Error('현재 이미지 처리가 끝난 뒤 다시 붙여넣어 주세요.');
     if(target==='target')$('targetImagePanel').open=true;

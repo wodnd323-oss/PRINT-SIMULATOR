@@ -63,9 +63,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--native-gs', action='store_true', help='Development comparison only; never a Windows release gate.')
+    parser.add_argument('--review-r2', action='store_true', help='Verify the follow-up R2 candidate against the original reference inputs.')
+    parser.add_argument('--review-r3', action='store_true', help='Verify R3 against the original reference inputs.')
+    parser.add_argument('--review-r4', action='store_true', help='Verify R4 against the original reference inputs.')
     args = parser.parse_args()
+    selected = [n for n in (2, 3, 4) if getattr(args, f'review_r{n}')]
+    if len(selected) > 1:
+        parser.error('Select one candidate revision.')
+    followup = bool(selected)
+    revision = f'11.2-followup-20261130-r{selected[0]}' if followup else '11.2'
     started = time.monotonic()
-    result = {'schema_version': 1, 'revision': '11.2',
+    result = {'schema_version': 1, 'revision': revision,
               'started_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
               'baseline_zip_sha256': BASELINE_ZIP_SHA256,
               'mode': 'native_development_comparison' if args.native_gs else 'bundled_windows_release_gate',
@@ -105,10 +113,20 @@ def main():
             assignments = {node.targets[0].id: ast.literal_eval(node.value) for node in tree.body
                            if isinstance(node, ast.Assign) and len(node.targets) == 1
                            and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ('REVISION', 'BUILD')}
-            need(assignments.get('REVISION') == '11.2', 'Startup revision is not 11.2.')
+            need(assignments.get('REVISION') == revision, f'Startup revision is not {revision}.')
             rgb_code = (APP / 'proof_rgb_image.py').read_text(encoding='utf8')
-            need(rgb_code.count("'render_revision':'11.2'") == 1, 'RGB importer revision is not exactly one 11.2 metadata field.')
-            return {'startup_revision': assignments['REVISION'], 'build': assignments.get('BUILD'), 'rgb_revision': '11.2'}
+            if not followup:
+                need(rgb_code.count("'render_revision':'11.2'") == 1, 'Unexpected V11.2 RGB importer metadata.')
+            else:
+                # The input reader changed intentionally. Exercise the packaged importer and inspect its output.
+                import proof_rgb_image
+                with tempfile.TemporaryDirectory() as folder:
+                    fixture = Path(folder) / 'source.png'
+                    Image.new('RGB', (2, 2), (48, 106, 145)).save(fixture)
+                    directory = proof_rgb_image.proof_image(fixture, Path(folder) / 'proof')
+                    info = json.loads((directory / 'gamut_info.json').read_text(encoding='utf8'))
+                    need(info.get('render_revision') == revision, 'Unexpected image render revision.')
+            return {'startup_revision': assignments['REVISION'], 'build': assignments.get('BUILD'), 'rgb_revision': revision}
 
         def preservation_check():
             rows = {}
@@ -118,15 +136,20 @@ def main():
                     rows[relative] = {'skipped': 'Windows DLL absent in native development copy', 'expected_sha256': expected}
                     continue
                 actual = sha(path)
+                if followup and relative == 'color_model.py':
+                    rows[relative] = {'actual_sha256': actual, 'reference_sha256': expected,
+                                      'validation': 'R2 tiled implementation: paired photo benchmark and math oracle'}
+                    continue
                 rows[relative] = {'actual_sha256': actual, 'expected_sha256': expected, 'equal': actual == expected}
-            code = (APP / 'proof_rgb_image.py').read_text(encoding='utf8').replace('\r\n', '\n').replace('\r', '\n')
-            need(code.count("'render_revision':'11.2'") == 1, 'Unexpected RGB importer revision metadata.')
-            normalized = code.replace("'render_revision':'11.2'", "'render_revision':'__REVISION__'")
-            normalized_sha = hashlib.sha256(normalized.encode('utf8')).hexdigest()
-            rows['proof_rgb_image.py_normalized'] = {'actual_sha256': normalized_sha,
-                                                    'expected_sha256': RGB_IMPORTER_NORMALIZED_SHA256,
-                                                    'equal': normalized_sha == RGB_IMPORTER_NORMALIZED_SHA256,
-                                                    'allowed_change': 'One render_revision value 11.1->11.2 and line endings only.'}
+            if not followup:
+                code = (APP / 'proof_rgb_image.py').read_text(encoding='utf8').replace('\r\n', '\n').replace('\r', '\n')
+                need(code.count("'render_revision':'11.2'") == 1, 'Unexpected RGB importer revision metadata.')
+                normalized = code.replace("'render_revision':'11.2'", "'render_revision':'__REVISION__'")
+                normalized_sha = hashlib.sha256(normalized.encode('utf8')).hexdigest()
+                rows['proof_rgb_image.py_normalized'] = {'actual_sha256': normalized_sha,
+                                                        'expected_sha256': RGB_IMPORTER_NORMALIZED_SHA256,
+                                                        'equal': normalized_sha == RGB_IMPORTER_NORMALIZED_SHA256,
+                                                        'allowed_change': 'One render_revision value 11.1->11.2 and line endings only.'}
             result['preserved_files'] = rows
             need(all(row.get('equal', True) for row in rows.values()), 'Original core/calibration/profile/reference preservation check failed.')
             need(len(document.get('anchors', [])) == 13, 'Default calibration does not have 13 anchors.')
@@ -222,7 +245,7 @@ def main():
                 directory = proof_pdf.render(path, temp / name, dpi=dpi)
                 info = json.loads((directory / 'preview_info.json').read_text(encoding='utf8'))
                 need(sha(path) == before and info['input_unchanged'], 'Input PDF was modified.')
-                need(info.get('render_revision') == '11.2', 'PDF render metadata revision is not 11.2.')
+                need(info.get('render_revision') == revision, f'PDF render metadata revision is not {revision}.')
                 return directory, info
 
             def delivered_check():

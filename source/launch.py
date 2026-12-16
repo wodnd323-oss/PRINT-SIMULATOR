@@ -1,4 +1,5 @@
 """Start the private local worker and wait for that exact worker to be ready."""
+from contextlib import contextmanager
 import argparse,http.client,json,os,pathlib,subprocess,sys,time,traceback,urllib.parse,uuid,webbrowser
 APP=pathlib.Path(__file__).resolve().parent
 sys.path.insert(0,str(APP))
@@ -16,10 +17,13 @@ def local_url(value):
 
 def urls():
     candidates=[]
-    try:candidates.append(json.loads((STATE/'active_instance.json').read_text('utf8')).get('url'))
+    try:
+        record = json.loads((STATE/'active_instance.json').read_text('utf8'))
+        if isinstance(record, dict) and isinstance(record.get('url'), str):
+            candidates.append(record['url'])
     except (OSError,ValueError):pass
     try:candidates.append((STATE/'current_url.txt').read_text('utf8'))
-    except OSError:pass
+    except (OSError, UnicodeError):pass
     candidates.append('http://127.0.0.1:8766')
     for value in dict.fromkeys(candidates):
         url=local_url(value)
@@ -32,7 +36,7 @@ def probe(url,startup_id=None):
     try:
         connection.request('GET','/health',headers={'Connection':'close'})
         response=connection.getresponse();info=json.loads(response.read(16384))
-        if (response.status==200 and info.get('app')=='HARDYS_PrintSimulator_Global'
+        if (response.status==200 and isinstance(info, dict) and info.get('app')=='HARDYS_PrintSimulator_Global'
             and info.get('root_id')==ROOT_ID and isinstance(info.get('version'),int)
             and info['version']>=BUILD and info.get('revision')==REVISION and (startup_id is None or info.get('startup_id')==startup_id)):
             return info
@@ -72,22 +76,48 @@ def wait_ready(process,startup_id,log_path,timeout=90):
     raise RuntimeError('시작이 완료되지 않았습니다. 마지막 단계: '+phase+'\n'
                        +'자세한 기록: '+str(log_path)+'\n'+tail(log_path))
 
+@contextmanager
+def launch_lock():
+    """Serialize the active check and worker startup across START.cmd processes."""
+    import errno
+    import msvcrt
+    deadline = time.monotonic() + 100
+    with (STATE / 'launch.lock').open('a+b') as lock:
+        lock.seek(0)
+        while True:
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('다른 실행 창의 시작 응답을 기다리다 시간이 지났습니다.') from error
+                time.sleep(.15)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--no-open',action='store_true');args=parser.parse_args()
     STATE.mkdir(exist_ok=True)
-    url=active()
-    if not url:
-        executable=APP/'runtime/python/pythonw.exe'
-        if not executable.is_file():raise RuntimeError('실행환경이 없습니다. 전체 설치 ZIP을 하위 폴더까지 모두 풀어 주세요.')
-        startup_id=uuid.uuid4().hex;log_path=STATE/('startup_'+startup_id+'.log')
-        atomic_json(STATE/'last_launch.json',{'startup_id':startup_id,'log':str(log_path),'version':BUILD})
-        print('HARDYS 실행 준비 중입니다. 처음 실행에는 시간이 걸릴 수 있습니다.',flush=True)
-        with log_path.open('ab',buffering=0) as log:
-            process=subprocess.Popen([str(executable),'-I','-X','utf8',str(APP/'background_server.py'),
-                                      '--no-open','--port','0','--startup-id',startup_id],
-                                     cwd=APP,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
-                                     creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP)
-        url=wait_ready(process,startup_id,log_path)
+    with launch_lock():
+        url=active()
+        if not url:
+            executable=APP/'runtime/python/pythonw.exe'
+            if not executable.is_file():raise RuntimeError('실행환경이 없습니다. 전체 설치 ZIP을 하위 폴더까지 모두 풀어 주세요.')
+            startup_id=uuid.uuid4().hex;log_path=STATE/('startup_'+startup_id+'.log')
+            atomic_json(STATE/'last_launch.json',{'startup_id':startup_id,'log':str(log_path),'version':BUILD})
+            print('HARDYS 실행 준비 중입니다. 처음 실행에는 시간이 걸릴 수 있습니다.',flush=True)
+            with log_path.open('ab',buffering=0) as log:
+                process=subprocess.Popen([str(executable),'-I','-X','utf8',str(APP/'background_server.py'),
+                                          '--no-open','--port','0','--startup-id',startup_id],
+                                         cwd=APP,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,
+                                         creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP)
+            url=wait_ready(process,startup_id,log_path)
     print('HARDYS_READY '+url,flush=True)
     if not args.no_open:webbrowser.open(url)
 
