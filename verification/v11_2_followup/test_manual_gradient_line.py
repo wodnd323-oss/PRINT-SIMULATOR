@@ -56,19 +56,30 @@ def main():
         assert np.array_equal(a, b[::-1])
 
         doc = json.loads((app / 'default_calibration.json').read_text(encoding='utf8'))
-        result = gradient.inverse_gradient(
-            root / 'rule-0.png', {'line': [[0, 5], [128, 5]], 'model_mode': 'photo',
-                                  'strength': 0, 'tac': 400}, doc)
-        assert result['target_stops'] == [first, last]
-        with Image.open(root / result['target_preview']) as image:
-            assert image.getpixel((0, 0)) == tuple(first)
-            assert image.getpixel((image.width - 1, 0)) == tuple(last)
-        candidate = result['two_stop']
-        assert candidate['mean_delta_e76'] == 0
-        assert candidate['saved_png_mean_delta_e76'] < 1
+        reports = {}
+        for mode in ('photo', 'icc'):
+            result = gradient.inverse_gradient(
+                root / 'rule-0.png', {'line': [[0, 5], [128, 5]], 'model_mode': mode,
+                                      'strength': 0, 'tac': 400}, doc)
+            assert result['target_stops'] == [first, last]
+            assert result['analysis']['line_source_samples'] == 33
+            with Image.open(root / result['target_preview']) as image:
+                pixels = np.asarray(image)
+                expected_stripe = np.rint(np.stack([
+                    np.interp(np.linspace(0, 1, image.width), np.linspace(0, 1, len(expected)), channel)
+                    for channel in expected.T
+                ], axis=-1)).astype('uint8')
+                assert np.array_equal(pixels, np.repeat(expected_stripe[None], image.height, axis=0)), mode
+            candidate = result['two_stop']
+            assert candidate['saved_png_max_ink_percent'] <= 400
+            assert np.isfinite(candidate['saved_png_mean_delta_e76'])
+            if mode == 'photo':
+                assert candidate['mean_delta_e76'] == 0
+                assert candidate['saved_png_mean_delta_e76'] < 1
+            reports[mode] = {'ends': result['target_stops'],
+                             'stored_mean_delta_e76': candidate['saved_png_mean_delta_e76']}
         print(json.dumps({'thin_line_orientations': 4, 'forward_and_reverse': True,
-                          'short_and_fractional': True, 'ends': result['target_stops'],
-                          'stored_mean_delta_e76': candidate['saved_png_mean_delta_e76']}))
+                          'short_and_fractional': True, 'reports': reports}))
 
 
 if __name__ == '__main__':

@@ -82,10 +82,15 @@ def gradient_input(path):
     edges = [[32, 65, 123], [235, 202, 63], [105, 39, 84]]
     x = np.linspace(0, 1, 257)
     ramp = np.rint(np.stack([np.interp(x, [0, .5, 1], channel) for channel in zip(*edges)], axis=-1))
+    # Each of the 33 selected coordinates sits on a five-pixel plateau.
+    # Both the old neighborhood median and selected-center sampler therefore
+    # see *exactly* the same target, including the clipped image endpoints.
+    for x in range(0, 257, 8):
+        ramp[max(0, x-2): min(257, x+3)] = ramp[x]
     Image.fromarray(np.tile(ramp[None].astype('uint8'), (13, 1, 1))).save(path)
 
 
-def record_gradient(work, filename, document, mode):
+def record_gradient(work, filename, document, mode, document_sampler):
     import numpy as np
     from PIL import Image
     from inverse_gradient import inverse_gradient
@@ -94,6 +99,25 @@ def record_gradient(work, filename, document, mode):
                'line': [[0, 6], [256, 6]]}
     report = inverse_gradient(filename, options, document)
     predictor = Predictor(document, report['strength'], mode)
+    analysis = report['analysis']
+    # Check the real output before normalizing exactly two documented metadata
+    # fields. No color, prediction, geometry, ICC or export field is ignored.
+    sampling, samples = analysis.pop('line_sampling'), analysis.pop('line_source_samples', None)
+    legacy = 'rounded pixel center; median of clipped 5x5 neighborhood'
+    selected = 'selected pixel centers only; short segments interpolated in encoded sRGB'
+    if document_sampler == 'selected':
+        assert (sampling, samples) == (selected, 33), (sampling, samples)
+    else:
+        assert (sampling, samples) == (legacy, None), (sampling, samples)
+    with Image.open(filename) as im:
+        oracle = np.asarray(im)[6, ::8]
+    with Image.open(work / report['target_preview']) as im:
+        sample_at = np.linspace(0, 1, im.width)
+        sample_from = np.linspace(0, 1, len(oracle))
+        expected_preview = np.rint(np.stack([
+            np.interp(sample_at, sample_from, c) for c in oracle.T
+        ], axis=-1)).astype('uint8')
+        assert np.array_equal(np.asarray(im), np.repeat(expected_preview[None], im.height, axis=0))
     report['target_preview'] = image_record(work / report['target_preview'])
     for variant in ('two_stop', 'three_stop'):
         item = report[variant]
@@ -116,7 +140,7 @@ def record_gradient(work, filename, document, mode):
     return report
 
 
-def collect(app, work):
+def collect(app, work, document_sampler):
     sys.path.insert(0, str(app))
     # server initializes state from its own module directory at import time.
     # Load that exact module from the temporary project from the start so no
@@ -171,7 +195,7 @@ def collect(app, work):
 
     ramp = work / 'three_stop.png'
     gradient_input(ramp)
-    gradients = {mode: record_gradient(work, ramp, changed, mode) for mode in ('photo', 'icc')}
+    gradients = {mode: record_gradient(work, ramp, changed, mode, document_sampler) for mode in ('photo', 'icc')}
     assert all(value['three_stop'] is not None for value in gradients.values()), 'Fixture must exercise three-stop paths'
     return {'imports': imported, 'previews': preview, 'single_color_inverse': inverses, 'gradients': gradients}
 
@@ -203,11 +227,12 @@ def main():
     parser.add_argument('--app', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--compare', type=Path)
+    parser.add_argument('--expected-sampler', choices=('legacy', 'selected'), required=True)
     args = parser.parse_args()
     app = args.app.resolve()
     assert os.name == 'nt' and Path(sys.executable).resolve() == (app/'runtime/python/python.exe').resolve()
     with tempfile.TemporaryDirectory(prefix='hardys_equivalence_') as temp:
-        report = collect(app, Path(temp).resolve())
+        report = collect(app, Path(temp).resolve(), args.expected_sampler)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf8')
     if args.compare:
@@ -217,7 +242,7 @@ def main():
     print(json.dumps({'imports': list(report['imports']), 'previews': len(report['previews']),
                       'single_color_inverse': len(report['single_color_inverse']),
                       'gradient_modes': list(report['gradients']),
-                      'exact_r2_equivalence': bool(args.compare)}))
+                      'exact_same_target_equivalence': bool(args.compare)}))
 
 
 if __name__ == '__main__':
